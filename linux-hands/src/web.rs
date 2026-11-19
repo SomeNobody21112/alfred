@@ -10,11 +10,12 @@ use serde_json::Value;
 use crate::parse::weather_code;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
-/// Wikipedia asks API clients to identify themselves; no personal data here.
+/// Wikipedia asks API clients to identify themselves; deliberately generic,
+/// so nothing about the user or their repositories is sent.
 const USER_AGENT: &str = concat!(
     "linux-hands/",
     env!("CARGO_PKG_VERSION"),
-    " (local voice assistant; https://github.com/SomeNobody21112/linux-hands)"
+    " (personal voice assistant)"
 );
 
 fn client() -> Result<reqwest::Client> {

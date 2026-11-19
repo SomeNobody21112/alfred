@@ -1,6 +1,5 @@
 [Unit]
 Description=linux-hands MCP server (voice control of the desktop)
-Documentation=https://github.com/SomeNobody21112/linux-hands
 # Needs the Wayland/Hyprland session variables, so start with the desktop.
 PartOf=graphical-session.target
 After=graphical-session.target

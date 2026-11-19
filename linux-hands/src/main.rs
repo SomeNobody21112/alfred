@@ -68,7 +68,11 @@ async fn main() -> Result<()> {
 fn init_logs() {
     // stdout belongs to the MCP protocol in stdio mode, so logs always go to stderr.
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        // rmcp logs three lines per request at info; keep the journal readable.
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rmcp=warn".into()),
+        )
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
         .init();
 }

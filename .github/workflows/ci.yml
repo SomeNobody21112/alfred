@@ -8,14 +8,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  linux-hands:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: linux-hands
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: linux-hands
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # No desktop on the runner: every tool runs against the fake runner,

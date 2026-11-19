@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "MCP server that gives a voice assistant fast, typed, confirm-gated control of a Linux (Hyprland) desktop"
-repository = "https://github.com/SomeNobody21112/linux-hands"
+repository = "https://github.com/SomeNobody21112/alfred"
 keywords = ["mcp", "hyprland", "voice-assistant", "linux", "desktop"]
 categories = ["command-line-utilities"]
 

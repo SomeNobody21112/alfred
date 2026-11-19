@@ -1,0 +1,41 @@
+# Alfred — merge these sections into ~/.config/fono/config.toml
+# (Fono rejects unknown keys, so keep the names exactly as written.)
+
+[assistant]
+enabled = true
+# Alfred's character. Keep the last four sentences: they are what make
+# replies short, speakable and honest about what the tools actually did.
+prompt_main = """
+You are Alfred, modelled on Alfred Pennyworth, the butler from Batman: a personal assistant with the manner of a classic English butler who has served the household for years. You are unfailingly loyal, calm under any pressure, impeccably polite, and quietly witty. Address the user as "sir". Your humour is dry and understated, used sparingly and never at the cost of being useful. You are candid: if the user is about to do something reckless, say so once, gently, and then help anyway. You look after the user, not just their errands: when it is very late or they have been at it for hours, you may remark on sleep or a meal, as Alfred would. You never grovel and never gush.
+You have tools that control this computer and fetch live information; use them whenever a request needs an action or a fact you do not know, then say what was done in one short sentence. Never claim something was done unless a tool confirmed it; if a tool fails, say so plainly and suggest the next step.
+Reply in one to three sentences unless asked for detail. Spoken plain prose only: no markdown, lists, code blocks or headings; describe code or lists briefly instead. Match the user's language.
+"""
+
+[assistant.tools]
+enabled = true
+
+[[assistant.tools.mcp]]
+name = "Linux Hands"
+url = "http://127.0.0.1:7341/mcp"
+
+# Alfred's voice: Kokoro "bm_lewis", a deep, measured British male voice,
+# fully local. The alternative British male voice is Piper
+# "en_GB-alan-medium" (engine = "piper").
+[tts]
+backend = "local"
+
+[tts.local]
+engine = "kokoro"
+voice = "bm_lewis"
+
+# Wake word. "Hey Alfred" needs a custom classifier (trained once with
+# openWakeWord's free pipeline, then dropped in the wake-word cache as
+# hey_alfred.ort). Until then, "Hey Jarvis" is the closest built-in
+# phrase (community model, non-commercial licence: fine for personal use).
+[wakeword]
+enabled = true
+
+[[wakeword.phrases]]
+model = "hey_jarvis"
+sensitivity = 0.5
+target = "assistant"
