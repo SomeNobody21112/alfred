@@ -1,0 +1,1670 @@
+//! The MCP tools. Each one wraps a standard desktop program, checks its result,
+//! and answers in a short sentence that can be spoken as-is.
+//!
+//! Design rules, in order of importance:
+//! 1. Never report something as done without reading back that it happened.
+//! 2. Anything destructive (power off, reboot, logout, suspend, shell commands)
+//!    waits for a click on a desktop Allow/Deny prompt. A model cannot click it.
+//! 3. Model-supplied text only ever travels as a separate argv entry, never
+//!    through a shell or into Hyprland's Lua.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Local;
+use rmcp::{
+    ErrorData as McpError, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    schemars, tool, tool_handler, tool_router,
+};
+use serde::{Deserialize, Deserializer};
+
+use crate::runner::Runner;
+use crate::{apps, hypr, parse, web};
+
+type ToolResult = Result<CallToolResult, McpError>;
+
+const SHORT: Duration = Duration::from_secs(5);
+const MEDIUM: Duration = Duration::from_secs(15);
+/// How long the Allow/Deny prompt waits. Fono gives a tool call 20 s in total,
+/// so the prompt and the command that follows must fit inside that together.
+pub const CONFIRM_SECS: u64 = 9;
+const COMMAND_SECS: u64 = 9;
+const TIMER_PREFIX: &str = "linux-hands-timer-";
+
+fn say(s: impl Into<String>) -> ToolResult {
+    Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
+}
+
+fn report(r: Result<String>) -> ToolResult {
+    match r {
+        Ok(s) => say(s),
+        // A tool error the model can read and pass on, not a protocol error.
+        Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            "{e:#}"
+        ))])),
+    }
+}
+
+/// Small local models sometimes send `"50"` or `50.0` or `"50%"` for a number.
+fn lenient_u32<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        I(u64),
+        F(f64),
+        S(String),
+    }
+    match Option::<N>::deserialize(d)? {
+        None => Ok(None),
+        Some(N::I(i)) => u32::try_from(i).map(Some).map_err(D::Error::custom),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(N::F(f)) if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) => {
+            Ok(Some(f.round() as u32))
+        }
+        Some(N::F(f)) => Err(D::Error::custom(format!("{f} is not a valid amount"))),
+        Some(N::S(s)) if s.trim().is_empty() => Ok(None),
+        Some(N::S(s)) => s
+            .trim()
+            .trim_end_matches('%')
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(D::Error::custom),
+    }
+}
+
+// ---------- parameters ----------
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OpenAppArgs {
+    /// The app as the user said it: "firefox", "files", "vs code", "terminal".
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOp {
+    List,
+    Focus,
+    Close,
+    Fullscreen,
+    Float,
+    #[serde(alias = "move")]
+    MoveToWorkspace,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WindowArgs {
+    pub action: WindowOp,
+    /// App or window title, e.g. "brave", "vscode", "youtube". Not needed for list.
+    #[serde(default)]
+    pub app: Option<String>,
+    /// Target workspace number, only for move_to_workspace.
+    #[serde(default, deserialize_with = "lenient_u32")]
+    pub workspace: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceArgs {
+    /// Workspace number to switch to (1-10).
+    #[serde(deserialize_with = "lenient_u32")]
+    #[schemars(with = "u32")]
+    pub number: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelOp {
+    Get,
+    Set,
+    #[serde(alias = "increase", alias = "louder", alias = "brighter")]
+    Up,
+    #[serde(alias = "decrease", alias = "quieter", alias = "dimmer")]
+    Down,
+    Mute,
+    Unmute,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDevice {
+    #[default]
+    #[serde(alias = "output", alias = "speakers", alias = "headphones")]
+    Speaker,
+    #[serde(alias = "mic", alias = "input")]
+    Microphone,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VolumeArgs {
+    pub action: LevelOp,
+    /// For set: the level 0-100. For up/down: how much to change (default 10).
+    #[serde(default, deserialize_with = "lenient_u32")]
+    pub percent: Option<u32>,
+    #[serde(default)]
+    pub device: AudioDevice,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BrightnessArgs {
+    /// get, set, up or down (mute/unmute do not apply).
+    pub action: LevelOp,
+    /// For set: the level 5-100. For up/down: how much to change (default 10).
+    #[serde(default, deserialize_with = "lenient_u32")]
+    pub percent: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaOp {
+    Status,
+    Play,
+    Pause,
+    #[serde(alias = "toggle", alias = "playpause", alias = "play-pause")]
+    PlayPause,
+    #[serde(alias = "skip")]
+    Next,
+    #[serde(alias = "prev", alias = "back")]
+    Previous,
+    Stop,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MediaArgs {
+    pub action: MediaOp,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RadioOp {
+    Status,
+    #[serde(alias = "scan", alias = "devices", alias = "networks")]
+    List,
+    On,
+    Off,
+    Connect,
+    Disconnect,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WifiArgs {
+    /// status, list, on, off or connect.
+    pub action: RadioOp,
+    /// Network name (SSID) for connect. Only saved or open networks can be joined.
+    #[serde(default)]
+    pub network: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BluetoothArgs {
+    /// status, list (paired devices), on, off, connect or disconnect.
+    pub action: RadioOp,
+    /// Paired device name for connect/disconnect, e.g. "headphones", "boAt".
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardOp {
+    #[serde(alias = "get", alias = "paste")]
+    Read,
+    #[serde(alias = "set", alias = "copy")]
+    Write,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClipboardArgs {
+    pub action: ClipboardOp,
+    /// Text to copy, for write.
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenTarget {
+    #[default]
+    #[serde(alias = "window", alias = "current_window")]
+    ActiveWindow,
+    #[serde(alias = "screen", alias = "full", alias = "everything")]
+    FullScreen,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ScreenArgs {
+    #[serde(default)]
+    pub target: ScreenTarget,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindArgs {
+    /// Part of the file or folder name, e.g. "resume", "invoice 2026".
+    pub query: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OpenArgs {
+    /// A web address (https://…) or a file/folder path (~/Documents/x.pdf).
+    pub target: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchArgs {
+    pub query: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LookupArgs {
+    /// Person, place, thing or idea to look up.
+    pub topic: String,
+    /// Wikipedia language code: "en" (default), "ta" for Tamil, "hi" for Hindi.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WeatherArgs {
+    /// City or town. Leave empty for the user's home city.
+    #[serde(default)]
+    pub place: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerOp {
+    #[serde(alias = "start", alias = "create", alias = "add")]
+    Set,
+    List,
+    #[serde(alias = "stop", alias = "delete", alias = "remove")]
+    Cancel,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TimerArgs {
+    pub action: TimerOp,
+    /// For a countdown: "10 minutes", "1 hour 30 minutes", "90 seconds".
+    #[serde(default)]
+    pub duration: Option<String>,
+    /// For a reminder at a clock time: "17:30", "5:30 pm", "tomorrow 9am".
+    #[serde(default)]
+    pub at: Option<String>,
+    /// What it is for, said aloud when it goes off: "tea", "call Amma".
+    #[serde(default)]
+    pub label: Option<String>,
+    /// For cancel: the label, or "all".
+    #[serde(default)]
+    pub which: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerOp {
+    Lock,
+    #[serde(alias = "sleep")]
+    Suspend,
+    #[serde(alias = "log_out", alias = "sign_out")]
+    Logout,
+    #[serde(alias = "restart")]
+    Reboot,
+    #[serde(alias = "power_off", alias = "poweroff", alias = "turn_off")]
+    Shutdown,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PowerArgs {
+    pub action: PowerOp,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CommandArgs {
+    /// A shell command line. The user must click Allow before it runs.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotesOp {
+    #[serde(alias = "save", alias = "add", alias = "note")]
+    Remember,
+    #[serde(alias = "find", alias = "search", alias = "list")]
+    Recall,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct NotesArgs {
+    pub action: NotesOp,
+    /// For remember: what to keep. For recall: words to search for (optional).
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+// ---------- the server ----------
+
+#[derive(Clone)]
+pub struct Hands {
+    runner: Runner,
+    data_dir: PathBuf,
+    home: PathBuf,
+    home_city: Option<String>,
+    tool_router: ToolRouter<Self>,
+}
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}… (cut off)")
+}
+
+/// Keep the last `max` characters: for command output the end matters most.
+fn tail(s: &str, max: usize) -> String {
+    let s = s.trim();
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_owned();
+    }
+    format!("…{}", s.chars().skip(n - max).collect::<String>())
+}
+
+#[tool_router]
+impl Hands {
+    /// `data_dir` holds notes; `home` is where file search and `~` point.
+    #[must_use]
+    pub fn new(
+        runner: Runner,
+        data_dir: PathBuf,
+        home: PathBuf,
+        home_city: Option<String>,
+    ) -> Self {
+        Self {
+            runner,
+            data_dir,
+            home,
+            home_city,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Ask the person at the desktop. Ok only if they clicked Allow.
+    async fn confirm(&self, what: &str) -> Result<()> {
+        let expire = format!("--expire-time={}", CONFIRM_SECS * 1000);
+        let args = [
+            "--app-name=Linux Hands",
+            "--icon=dialog-warning",
+            &expire,
+            "--action=allow=Allow",
+            "--action=deny=Deny",
+            "Allow this?",
+            what,
+        ];
+        match self
+            .runner
+            .run("notify-send", &args, Duration::from_secs(CONFIRM_SECS + 1))
+            .await
+        {
+            Ok(o) if o.stdout.trim() == "allow" => Ok(()),
+            Ok(o) if o.stdout.trim() == "deny" => {
+                bail!("Not done: the user clicked Deny for: {what}")
+            }
+            Ok(_) | Err(_) => {
+                bail!("Not done: nobody clicked Allow within {CONFIRM_SECS} seconds for: {what}")
+            }
+        }
+    }
+
+    // ----- apps and windows -----
+
+    #[tool(
+        description = "Open (launch) an installed application by name, e.g. firefox, files, terminal, vs code, settings."
+    )]
+    async fn open_app(&self, Parameters(a): Parameters<OpenAppArgs>) -> ToolResult {
+        report(self.open_app_impl(&a.name).await)
+    }
+
+    async fn open_app_impl(&self, name: &str) -> Result<String> {
+        let q = name.trim().to_lowercase();
+        let q = q.strip_prefix("the ").unwrap_or(&q);
+        let installed = apps::installed(&apps::application_dirs());
+        let mut chosen = None;
+        if matches!(q, "browser" | "web browser" | "internet") {
+            let out = self
+                .runner
+                .run("xdg-settings", &["get", "default-web-browser"], SHORT)
+                .await;
+            if let Ok(o) = out {
+                let id = o.stdout.trim().trim_end_matches(".desktop").to_owned();
+                chosen = installed.iter().find(|a| a.id == id).cloned();
+            }
+        }
+        let app = match chosen {
+            Some(a) => a,
+            None => apps::best_match(q, &installed)
+                .cloned()
+                .ok_or_else(|| anyhow!("No installed app matches '{name}'."))?,
+        };
+        self.runner.spawn_detached("gtk-launch", &[&app.id])?;
+        Ok(format!("Opening {}.", app.name))
+    }
+
+    #[tool(
+        description = "List, focus, close, fullscreen, float or move app windows. Use app to say which window (e.g. brave, vscode)."
+    )]
+    async fn window(&self, Parameters(a): Parameters<WindowArgs>) -> ToolResult {
+        report(self.window_impl(a).await)
+    }
+
+    async fn window_impl(&self, a: WindowArgs) -> Result<String> {
+        let clients = hypr::clients(&self.runner).await?;
+        if a.action == WindowOp::List {
+            if clients.is_empty() {
+                return Ok("No windows are open.".into());
+            }
+            let list: Vec<String> = clients.iter().map(hypr::Client::describe).collect();
+            return Ok(format!("{} windows: {}.", list.len(), list.join("; ")));
+        }
+        let name = a
+            .app
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("Say which window, e.g. app=\"brave\"."))?;
+        let c = hypr::find(name, &clients)
+            .ok_or_else(|| anyhow!("No open window matches '{name}'."))?;
+        let (action, verb) = match a.action {
+            WindowOp::Focus => (hypr::WindowAction::Focus, "Switched to"),
+            WindowOp::Close => (hypr::WindowAction::Close, "Closed"),
+            WindowOp::Fullscreen => (hypr::WindowAction::Fullscreen, "Toggled fullscreen for"),
+            WindowOp::Float => (hypr::WindowAction::Float, "Toggled floating for"),
+            WindowOp::MoveToWorkspace => {
+                let ws = a
+                    .workspace
+                    .filter(|n| (1..=99).contains(n))
+                    .ok_or_else(|| anyhow!("Say which workspace number (1-99)."))?;
+                (hypr::WindowAction::MoveTo(ws), "Moved")
+            }
+            WindowOp::List => unreachable!("handled above"),
+        };
+        hypr::dispatch(&self.runner, &hypr::window_expr(action, &c.address)?).await?;
+        let suffix = match action {
+            hypr::WindowAction::MoveTo(ws) => format!(" to workspace {ws}"),
+            _ => String::new(),
+        };
+        Ok(format!("{verb} {}{suffix}.", c.short_class()))
+    }
+
+    #[tool(description = "Switch to a workspace (virtual desktop) by number.")]
+    async fn switch_workspace(&self, Parameters(a): Parameters<WorkspaceArgs>) -> ToolResult {
+        report(
+            async {
+                let n = a
+                    .number
+                    .filter(|n| (1..=99).contains(n))
+                    .ok_or_else(|| anyhow!("Say a workspace number from 1 to 99."))?;
+                hypr::dispatch(&self.runner, &hypr::workspace_expr(n)).await?;
+                Ok(format!("On workspace {n}."))
+            }
+            .await,
+        )
+    }
+
+    // ----- sound, screen, media -----
+
+    #[tool(description = "Get or change the speaker or microphone volume, or mute/unmute it.")]
+    async fn volume(&self, Parameters(a): Parameters<VolumeArgs>) -> ToolResult {
+        report(self.volume_impl(a).await)
+    }
+
+    async fn volume_impl(&self, a: VolumeArgs) -> Result<String> {
+        let (target, label) = match a.device {
+            AudioDevice::Speaker => ("@DEFAULT_AUDIO_SINK@", "Volume"),
+            AudioDevice::Microphone => ("@DEFAULT_AUDIO_SOURCE@", "Microphone"),
+        };
+        let step = a.percent.unwrap_or(10).min(100);
+        let change: Option<Vec<String>> = match a.action {
+            LevelOp::Get => None,
+            LevelOp::Set => {
+                let p = a
+                    .percent
+                    .ok_or_else(|| anyhow!("Say what level to set, 0 to 100."))?
+                    .min(100);
+                Some(vec![
+                    "set-volume".into(),
+                    "-l".into(),
+                    "1.0".into(),
+                    target.into(),
+                    format!("{p}%"),
+                ])
+            }
+            LevelOp::Up => Some(vec![
+                "set-volume".into(),
+                "-l".into(),
+                "1.0".into(),
+                target.into(),
+                format!("{step}%+"),
+            ]),
+            LevelOp::Down => Some(vec![
+                "set-volume".into(),
+                target.into(),
+                format!("{step}%-"),
+            ]),
+            LevelOp::Mute => Some(vec!["set-mute".into(), target.into(), "1".into()]),
+            LevelOp::Unmute => Some(vec!["set-mute".into(), target.into(), "0".into()]),
+        };
+        if let Some(args) = change {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = self.runner.run("wpctl", &args, SHORT).await?;
+            if !out.success {
+                bail!("Could not change it: {}", out.reason());
+            }
+        }
+        // Read back so the answer is what the system now says, not what we hoped.
+        let out = self
+            .runner
+            .run("wpctl", &["get-volume", target], SHORT)
+            .await?;
+        let (pct, muted) = parse::wpctl_volume(&out.stdout).ok_or_else(|| {
+            anyhow!(
+                "Could not read the {}: {}",
+                label.to_lowercase(),
+                out.reason()
+            )
+        })?;
+        Ok(if muted {
+            format!("{label} is muted (level {pct}%).")
+        } else {
+            format!("{label} is at {pct}%.")
+        })
+    }
+
+    #[tool(description = "Get or change the screen brightness.")]
+    async fn brightness(&self, Parameters(a): Parameters<BrightnessArgs>) -> ToolResult {
+        report(self.brightness_impl(a).await)
+    }
+
+    async fn brightness_impl(&self, a: BrightnessArgs) -> Result<String> {
+        let step = a.percent.unwrap_or(10).min(100);
+        // Never let a voice command turn the screen fully black.
+        let value = match a.action {
+            LevelOp::Get => None,
+            LevelOp::Set => Some(format!(
+                "{}%",
+                a.percent
+                    .ok_or_else(|| anyhow!("Say what level to set, 5 to 100."))?
+                    .clamp(5, 100)
+            )),
+            LevelOp::Up => Some(format!("{step}%+")),
+            LevelOp::Down => Some(format!("{step}%-")),
+            LevelOp::Mute | LevelOp::Unmute => bail!("Brightness can be get, set, up or down."),
+        };
+        let out = match value {
+            Some(v) => {
+                self.runner
+                    .run("brightnessctl", &["-m", "-n", "5%", "set", &v], SHORT)
+                    .await?
+            }
+            None => self.runner.run("brightnessctl", &["-m"], SHORT).await?,
+        };
+        if !out.success {
+            bail!("Could not change brightness: {}", out.reason());
+        }
+        let pct = parse::brightnessctl_percent(&out.stdout)
+            .ok_or_else(|| anyhow!("Could not read brightness: {}", out.reason()))?;
+        Ok(format!("Brightness is at {pct}%."))
+    }
+
+    #[tool(
+        description = "Control music and video playing in any app: play, pause, play_pause, next, previous, stop, or status (what is playing)."
+    )]
+    async fn media(&self, Parameters(a): Parameters<MediaArgs>) -> ToolResult {
+        report(self.media_impl(a.action).await)
+    }
+
+    async fn media_impl(&self, op: MediaOp) -> Result<String> {
+        let verb = match op {
+            MediaOp::Status => None,
+            MediaOp::Play => Some("play"),
+            MediaOp::Pause => Some("pause"),
+            MediaOp::PlayPause => Some("play-pause"),
+            MediaOp::Next => Some("next"),
+            MediaOp::Previous => Some("previous"),
+            MediaOp::Stop => Some("stop"),
+        };
+        if let Some(v) = verb {
+            let out = self.runner.run("playerctl", &[v], SHORT).await?;
+            if !out.success {
+                bail!("Nothing to control: {}", out.reason());
+            }
+            // Players update their metadata asynchronously after next/previous.
+            if matches!(op, MediaOp::Next | MediaOp::Previous) {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+        let out = self
+            .runner
+            .run(
+                "playerctl",
+                &["metadata", "--format", "{{status}}|{{artist}}|{{title}}"],
+                SHORT,
+            )
+            .await?;
+        if !out.success {
+            return Ok("Nothing is playing.".into());
+        }
+        let parts: Vec<&str> = out.stdout.trim().splitn(3, '|').collect();
+        let (status, artist, title) = (
+            parts.first().copied().unwrap_or(""),
+            parts.get(1).copied().unwrap_or(""),
+            parts.get(2).copied().unwrap_or(""),
+        );
+        let what = match (artist.trim(), title.trim()) {
+            ("", "") => "something".to_owned(),
+            ("", t) => t.to_owned(),
+            (a, t) => format!("{t} by {a}"),
+        };
+        Ok(format!("{status}: {what}."))
+    }
+
+    // ----- connections -----
+
+    #[tool(
+        description = "Wi-Fi: status, list nearby networks, turn on/off, or connect to a saved/open network by name."
+    )]
+    async fn wifi(&self, Parameters(a): Parameters<WifiArgs>) -> ToolResult {
+        report(self.wifi_impl(a).await)
+    }
+
+    async fn wifi_impl(&self, a: WifiArgs) -> Result<String> {
+        match a.action {
+            RadioOp::On | RadioOp::Off => {
+                let state = if a.action == RadioOp::On { "on" } else { "off" };
+                let out = self
+                    .runner
+                    .run("nmcli", &["radio", "wifi", state], MEDIUM)
+                    .await?;
+                if !out.success {
+                    bail!("Could not turn Wi-Fi {state}: {}", out.reason());
+                }
+                Ok(format!("Wi-Fi is {state}."))
+            }
+            RadioOp::Status => {
+                let radio = self.runner.run("nmcli", &["radio", "wifi"], SHORT).await?;
+                if radio.stdout.trim() != "enabled" {
+                    return Ok("Wi-Fi is off.".into());
+                }
+                let out = self
+                    .runner
+                    .run(
+                        "nmcli",
+                        &[
+                            "-t",
+                            "-f",
+                            "IN-USE,SSID,SIGNAL,SECURITY",
+                            "dev",
+                            "wifi",
+                            "list",
+                            "--rescan",
+                            "no",
+                        ],
+                        MEDIUM,
+                    )
+                    .await?;
+                Ok(
+                    match parse::nmcli_wifi_list(&out.stdout)
+                        .into_iter()
+                        .find(|n| n.in_use)
+                    {
+                        Some(n) => format!("Connected to {} (signal {}%).", n.ssid, n.signal),
+                        None => "Wi-Fi is on but not connected.".into(),
+                    },
+                )
+            }
+            RadioOp::List => {
+                let out = self
+                    .runner
+                    .run(
+                        "nmcli",
+                        &[
+                            "-t",
+                            "-f",
+                            "IN-USE,SSID,SIGNAL,SECURITY",
+                            "dev",
+                            "wifi",
+                            "list",
+                        ],
+                        MEDIUM,
+                    )
+                    .await?;
+                if !out.success {
+                    bail!("Could not scan: {}", out.reason());
+                }
+                let nets = parse::nmcli_wifi_list(&out.stdout);
+                if nets.is_empty() {
+                    return Ok("No Wi-Fi networks found.".into());
+                }
+                let list: Vec<String> = nets
+                    .iter()
+                    .take(8)
+                    .map(|n| {
+                        format!(
+                            "{}{} {}%{}",
+                            n.ssid,
+                            if n.in_use { " (connected)" } else { "" },
+                            n.signal,
+                            if n.secured { "" } else { " open" }
+                        )
+                    })
+                    .collect();
+                Ok(format!("Networks: {}.", list.join(", ")))
+            }
+            RadioOp::Connect => {
+                let net = a
+                    .network
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Say which network to join."))?;
+                // A saved connection first; otherwise try it as an open network.
+                let saved = self
+                    .runner
+                    .run("nmcli", &["connection", "up", "id", net], MEDIUM)
+                    .await?;
+                if saved.success {
+                    return Ok(format!("Connected to {net}."));
+                }
+                let open = self
+                    .runner
+                    .run("nmcli", &["dev", "wifi", "connect", net], MEDIUM)
+                    .await?;
+                if open.success {
+                    Ok(format!("Connected to {net}."))
+                } else {
+                    bail!(
+                        "Could not join {net}. Networks with a new password must be joined from the Wi-Fi menu. ({})",
+                        open.reason()
+                    )
+                }
+            }
+            RadioOp::Disconnect => {
+                let out = self
+                    .runner
+                    .run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "dev"], SHORT)
+                    .await?;
+                let dev = out
+                    .stdout
+                    .lines()
+                    .map(parse::nmcli_fields)
+                    .find(|f| f.len() >= 3 && f[1] == "wifi" && f[2] == "connected")
+                    .map(|f| f[0].clone())
+                    .ok_or_else(|| anyhow!("Wi-Fi is not connected."))?;
+                let out = self
+                    .runner
+                    .run("nmcli", &["dev", "disconnect", &dev], MEDIUM)
+                    .await?;
+                if out.success {
+                    Ok("Wi-Fi disconnected.".into())
+                } else {
+                    bail!("Could not disconnect: {}", out.reason())
+                }
+            }
+        }
+    }
+
+    #[tool(
+        description = "Bluetooth: status, list paired devices, turn on/off, connect or disconnect a paired device by name."
+    )]
+    async fn bluetooth(&self, Parameters(a): Parameters<BluetoothArgs>) -> ToolResult {
+        report(self.bluetooth_impl(a).await)
+    }
+
+    async fn bluetooth_impl(&self, a: BluetoothArgs) -> Result<String> {
+        match a.action {
+            RadioOp::On | RadioOp::Off => {
+                let state = if a.action == RadioOp::On { "on" } else { "off" };
+                let out = self
+                    .runner
+                    .run("bluetoothctl", &["power", state], MEDIUM)
+                    .await?;
+                if !out.success || out.stdout.contains("Failed") {
+                    bail!("Could not turn Bluetooth {state}: {}", out.reason());
+                }
+                Ok(format!("Bluetooth is {state}."))
+            }
+            RadioOp::Status => {
+                let show = self.runner.run("bluetoothctl", &["show"], SHORT).await?;
+                if parse::colon_value(&show.stdout, "Powered") != Some("yes") {
+                    return Ok("Bluetooth is off.".into());
+                }
+                let out = self
+                    .runner
+                    .run("bluetoothctl", &["devices", "Connected"], SHORT)
+                    .await?;
+                let names: Vec<String> = parse::bluetooth_devices(&out.stdout)
+                    .into_iter()
+                    .map(|(_, n)| n)
+                    .collect();
+                Ok(if names.is_empty() {
+                    "Bluetooth is on; nothing is connected.".into()
+                } else {
+                    format!("Bluetooth is on; connected to {}.", names.join(", "))
+                })
+            }
+            RadioOp::List => {
+                let out = self
+                    .runner
+                    .run("bluetoothctl", &["devices", "Paired"], SHORT)
+                    .await?;
+                let names: Vec<String> = parse::bluetooth_devices(&out.stdout)
+                    .into_iter()
+                    .map(|(_, n)| n)
+                    .collect();
+                Ok(if names.is_empty() {
+                    "No paired Bluetooth devices.".into()
+                } else {
+                    format!("Paired devices: {}.", names.join(", "))
+                })
+            }
+            RadioOp::Connect | RadioOp::Disconnect => {
+                let want = a
+                    .device
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Say which device."))?;
+                let out = self
+                    .runner
+                    .run("bluetoothctl", &["devices", "Paired"], SHORT)
+                    .await?;
+                let devices = parse::bluetooth_devices(&out.stdout);
+                let wl = want.to_lowercase();
+                let (mac, name) = devices
+                    .iter()
+                    .find(|(_, n)| n.to_lowercase() == wl)
+                    .or_else(|| devices.iter().find(|(_, n)| n.to_lowercase().contains(&wl)))
+                    .ok_or_else(|| anyhow!("No paired device matches '{want}'."))?;
+                let verb = if a.action == RadioOp::Connect {
+                    "connect"
+                } else {
+                    "disconnect"
+                };
+                let out = self
+                    .runner
+                    .run("bluetoothctl", &[verb, mac], MEDIUM)
+                    .await?;
+                let ok = out.success
+                    && (out.stdout.contains("successful") || out.stdout.contains("Successful"));
+                if ok {
+                    Ok(format!(
+                        "{}ed {name}.",
+                        if verb == "connect" {
+                            "Connect"
+                        } else {
+                            "Disconnect"
+                        }
+                    ))
+                } else {
+                    bail!("Could not {verb} {name}: {}", out.reason())
+                }
+            }
+        }
+    }
+
+    // ----- clipboard and screen -----
+
+    #[tool(description = "Read what is on the clipboard, or copy text to it.")]
+    async fn clipboard(&self, Parameters(a): Parameters<ClipboardArgs>) -> ToolResult {
+        report(
+            async {
+                match a.action {
+                    ClipboardOp::Read => {
+                        let out = self
+                            .runner
+                            .run("wl-paste", &["--no-newline", "--type", "text"], SHORT)
+                            .await?;
+                        if !out.success || out.stdout.trim().is_empty() {
+                            return Ok("The clipboard has no text.".into());
+                        }
+                        Ok(format!("Clipboard: {}", clip(&out.stdout, 2000)))
+                    }
+                    ClipboardOp::Write => {
+                        let text = a
+                            .text
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .ok_or_else(|| anyhow!("Say what to copy."))?;
+                        self.runner.feed("wl-copy", &[], text, SHORT).await?;
+                        Ok("Copied to the clipboard.".into())
+                    }
+                }
+            }
+            .await,
+        )
+    }
+
+    /// Geometry (`x,y wxh`) of the focused window, for grim.
+    async fn active_geometry(&self) -> Result<String> {
+        let out = self
+            .runner
+            .run("hyprctl", &["activewindow", "-j"], SHORT)
+            .await?;
+        let v: serde_json::Value =
+            serde_json::from_str(&out.stdout).map_err(|_| anyhow!("No window is focused."))?;
+        let (x, y, w, h) = (
+            v["at"][0].as_i64(),
+            v["at"][1].as_i64(),
+            v["size"][0].as_i64(),
+            v["size"][1].as_i64(),
+        );
+        match (x, y, w, h) {
+            (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => {
+                Ok(format!("{x},{y} {w}x{h}"))
+            }
+            _ => bail!("No window is focused."),
+        }
+    }
+
+    async fn capture(&self, target: ScreenTarget, path: &Path) -> Result<()> {
+        let p = path.to_string_lossy().into_owned();
+        let out = match target {
+            ScreenTarget::FullScreen => self.runner.run("grim", &[&p], MEDIUM).await?,
+            ScreenTarget::ActiveWindow => {
+                let g = self.active_geometry().await?;
+                self.runner.run("grim", &["-g", &g, &p], MEDIUM).await?
+            }
+        };
+        if out.success {
+            Ok(())
+        } else {
+            bail!("Screenshot failed: {}", out.reason())
+        }
+    }
+
+    #[tool(
+        description = "Read the text visible on screen (OCR), from the active window (default) or the full screen. Use it to answer questions about what the user is looking at.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_screen(&self, Parameters(a): Parameters<ScreenArgs>) -> ToolResult {
+        report(
+            async {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("linux-hands-ocr-{}-{n}.png", std::process::id()));
+                self.capture(a.target, &path).await?;
+                let p = path.to_string_lossy().into_owned();
+                let out = self
+                    .runner
+                    .run("tesseract", &[&p, "stdout", "--psm", "3"], MEDIUM)
+                    .await;
+                let _ = std::fs::remove_file(&path);
+                let out = out?;
+                if !out.success {
+                    bail!("Text recognition failed: {}", out.reason());
+                }
+                let text: Vec<&str> = out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if text.is_empty() {
+                    return Ok("I could not find any readable text there.".into());
+                }
+                Ok(format!("Text on screen:\n{}", clip(&text.join("\n"), 3000)))
+            }
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Save a screenshot of the active window (default) or the full screen to ~/Pictures/Screenshots."
+    )]
+    async fn screenshot(&self, Parameters(a): Parameters<ScreenArgs>) -> ToolResult {
+        report(
+            async {
+                let dir = self.home.join("Pictures/Screenshots");
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                let path = dir.join(format!(
+                    "screenshot-{}.png",
+                    Local::now().format("%Y-%m-%d-%H%M%S")
+                ));
+                self.capture(a.target, &path).await?;
+                Ok(format!("Saved the screenshot to {}.", path.display()))
+            }
+            .await,
+        )
+    }
+
+    // ----- files and the web -----
+
+    #[tool(
+        description = "Find files or folders in the user's home by part of their name. Returns up to 10 paths.",
+        annotations(read_only_hint = true)
+    )]
+    async fn find_files(&self, Parameters(a): Parameters<FindArgs>) -> ToolResult {
+        report(self.find_impl(&a.query).await)
+    }
+
+    async fn find_impl(&self, query: &str) -> Result<String> {
+        let q = query.trim();
+        if q.len() < 2 {
+            bail!("Say a longer part of the name.");
+        }
+        let home = self.home.to_string_lossy().into_owned();
+        let ql = q.to_lowercase();
+        let keep = |p: &str| p.starts_with(&home) && !p[home.len()..].contains("/.");
+        let mut hits: Vec<String> = Vec::new();
+        if let Ok(out) = self
+            .runner
+            .run("plocate", &["-i", "-l", "400", "--", q], MEDIUM)
+            .await
+            && out.success
+        {
+            hits = out
+                .stdout
+                .lines()
+                .filter(|p| keep(p))
+                .map(str::to_owned)
+                .collect();
+        }
+        if hits.is_empty() {
+            // The plocate index is rebuilt daily, so very new files need a live search.
+            let out = self
+                .runner
+                .run("fd", &["-i", "--max-results", "50", "--", q, &home], MEDIUM)
+                .await?;
+            hits = out
+                .stdout
+                .lines()
+                .filter(|p| keep(p))
+                .map(|p| p.trim_end_matches('/').to_owned())
+                .collect();
+        }
+        if hits.is_empty() {
+            return Ok(format!("Nothing in your home folder is named like '{q}'."));
+        }
+        // Names that contain the words beat paths that only pass through a matching folder.
+        let base = |p: &str| {
+            Path::new(p)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        hits.sort_by_key(|p| (!base(p).contains(&ql), p.len()));
+        hits.dedup();
+        let shown: Vec<String> = hits
+            .iter()
+            .take(10)
+            .map(|p| p.replacen(&home, "~", 1))
+            .collect();
+        Ok(format!(
+            "Found {}{}: {}",
+            hits.len().min(10),
+            if hits.len() > 10 { "+" } else { "" },
+            shown.join(", ")
+        ))
+    }
+
+    #[tool(
+        description = "Open a web address in the browser, or a file or folder in its default app."
+    )]
+    async fn open(&self, Parameters(a): Parameters<OpenArgs>) -> ToolResult {
+        report(self.open_impl(&a.target))
+    }
+
+    fn open_impl(&self, target: &str) -> Result<String> {
+        let t = target.trim();
+        if t.is_empty() {
+            bail!("Say what to open.");
+        }
+        let lower = t.to_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            let url =
+                reqwest::Url::parse(t).map_err(|e| anyhow!("That is not a valid address: {e}"))?;
+            self.runner.spawn_detached("xdg-open", &[url.as_str()])?;
+            return Ok(format!(
+                "Opening {}.",
+                url.host_str().unwrap_or(url.as_str())
+            ));
+        }
+        if lower.contains("://") {
+            bail!("Only http, https and mailto links can be opened.");
+        }
+        let path = match t.strip_prefix("~") {
+            Some(rest) => self.home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(t),
+        };
+        let meta =
+            std::fs::metadata(&path).map_err(|_| anyhow!("{} does not exist.", path.display()))?;
+        // Opening an executable could run it; that must go through run_command's prompt.
+        if meta.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                bail!(
+                    "{} is a program; I only open documents and folders.",
+                    path.display()
+                );
+            }
+        }
+        let p = path.to_string_lossy().into_owned();
+        self.runner.spawn_detached("xdg-open", &[&p])?;
+        Ok(format!(
+            "Opening {}.",
+            path.file_name()
+                .map_or(p.clone(), |f| f.to_string_lossy().into_owned())
+        ))
+    }
+
+    #[tool(
+        description = "Search the web: opens the results in the browser so the user can see them."
+    )]
+    async fn web_search(&self, Parameters(a): Parameters<SearchArgs>) -> ToolResult {
+        report((|| {
+            let q = a.query.trim();
+            if q.is_empty() {
+                bail!("Say what to search for.");
+            }
+            let url = reqwest::Url::parse_with_params("https://duckduckgo.com/", &[("q", q)])?;
+            self.runner.spawn_detached("xdg-open", &[url.as_str()])?;
+            Ok(format!("Searching the web for {q}."))
+        })())
+    }
+
+    #[tool(
+        description = "Answer a factual question about a person, place, thing or event from Wikipedia. Returns a short spoken summary.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn lookup(&self, Parameters(a): Parameters<LookupArgs>) -> ToolResult {
+        let lang = a
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or("en")
+            .to_lowercase();
+        report(web::lookup(a.topic.trim(), &lang).await)
+    }
+
+    #[tool(
+        description = "Current weather and today's and tomorrow's forecast for a place.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn weather(&self, Parameters(a): Parameters<WeatherArgs>) -> ToolResult {
+        let place = a
+            .place
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.home_city.clone());
+        match place {
+            Some(p) => report(web::weather(&p).await),
+            None => report(Err(anyhow!(
+                "Which city? (Set LINUX_HANDS_HOME_CITY to skip this question.)"
+            ))),
+        }
+    }
+
+    // ----- time -----
+
+    #[tool(
+        description = "Set a countdown timer (duration) or a reminder at a clock time (at), list them, or cancel one. When it goes off the user gets a notification, a sound and a spoken message."
+    )]
+    async fn timer(&self, Parameters(a): Parameters<TimerArgs>) -> ToolResult {
+        report(self.timer_impl(a).await)
+    }
+
+    async fn timer_impl(&self, a: TimerArgs) -> Result<String> {
+        match a.action {
+            TimerOp::Set => {
+                let label = a
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or("Timer")
+                    .chars()
+                    .take(120)
+                    .collect::<String>();
+                let now = Local::now().naive_local();
+                let (spec, reply) = match (
+                    a.duration.as_deref().filter(|s| !s.trim().is_empty()),
+                    a.at.as_deref().filter(|s| !s.trim().is_empty()),
+                ) {
+                    (Some(d), _) => {
+                        let secs = parse::duration(d).map_err(|e| anyhow!(e))?;
+                        let rings = now + chrono::Duration::seconds(i64::try_from(secs)?);
+                        let name = if label == "Timer" {
+                            "Timer".to_owned()
+                        } else {
+                            format!("{label} timer")
+                        };
+                        (
+                            format!("--on-active={secs}s"),
+                            format!(
+                                "{name} set for {}; it goes off at {}.",
+                                parse::human_duration(secs),
+                                rings.format("%H:%M")
+                            ),
+                        )
+                    }
+                    (None, Some(at)) => {
+                        let when = parse::when(at, now).map_err(|e| anyhow!(e))?;
+                        let day = if when.date() == now.date() {
+                            "today".to_owned()
+                        } else {
+                            when.format("%A %-d %B").to_string()
+                        };
+                        (
+                            format!("--on-calendar={}", when.format("%Y-%m-%d %H:%M:%S")),
+                            format!(
+                                "Reminder \"{label}\" set for {} {day}.",
+                                when.format("%H:%M")
+                            ),
+                        )
+                    }
+                    (None, None) => bail!("Say how long (duration) or what time (at)."),
+                };
+                let unit = format!(
+                    "{TIMER_PREFIX}{}-{}",
+                    Local::now().format("%H%M%S"),
+                    SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                let exe = std::env::current_exe()
+                    .context("finding my own path")?
+                    .to_string_lossy()
+                    .into_owned();
+                let (unit_arg, desc_arg) =
+                    (format!("--unit={unit}"), format!("--description={label}"));
+                let args = [
+                    "--user",
+                    unit_arg.as_str(),
+                    desc_arg.as_str(),
+                    "--collect",
+                    "--timer-property=AccuracySec=1s",
+                    spec.as_str(),
+                    "--",
+                    exe.as_str(),
+                    "ring",
+                    label.as_str(),
+                ];
+                let out = self.runner.run("systemd-run", &args, SHORT).await?;
+                if !out.success {
+                    bail!("Could not set it: {}", out.reason());
+                }
+                Ok(reply)
+            }
+            TimerOp::List => {
+                let timers = self.timers().await?;
+                if timers.is_empty() {
+                    return Ok("No timers or reminders are set.".into());
+                }
+                let list: Vec<String> = timers
+                    .iter()
+                    .map(|(_, label, left)| format!("{label} in {}", parse::human_duration(*left)))
+                    .collect();
+                Ok(format!("{}.", list.join("; ")))
+            }
+            TimerOp::Cancel => {
+                let which = a
+                    .which
+                    .as_deref()
+                    .or(a.label.as_deref())
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default();
+                let timers = self.timers().await?;
+                if timers.is_empty() {
+                    return Ok("There are no timers to cancel.".into());
+                }
+                // "all", or no name when there is only one: cancel everything listed.
+                let everything = matches!(which.as_str(), "all" | "everything")
+                    || (which.is_empty() && timers.len() == 1);
+                let chosen: Vec<&(String, String, u64)> = if everything {
+                    timers.iter().collect()
+                } else if which.is_empty() {
+                    bail!("Which one? There are {} timers.", timers.len());
+                } else {
+                    let m: Vec<_> = timers
+                        .iter()
+                        .filter(|(_, l, _)| l.to_lowercase().contains(&which))
+                        .collect();
+                    if m.is_empty() {
+                        bail!("No timer is called '{which}'.");
+                    }
+                    m
+                };
+                let mut done = Vec::new();
+                for (unit, label, _) in chosen {
+                    let out = self
+                        .runner
+                        .run("systemctl", &["--user", "stop", unit], SHORT)
+                        .await?;
+                    if out.success {
+                        done.push(label.clone());
+                    }
+                }
+                if done.is_empty() {
+                    bail!("Could not cancel it.")
+                } else {
+                    Ok(format!("Cancelled: {}.", done.join(", ")))
+                }
+            }
+        }
+    }
+
+    /// (timer unit, label, seconds left) for every pending timer we created.
+    async fn timers(&self) -> Result<Vec<(String, String, u64)>> {
+        let out = self
+            .runner
+            .run(
+                "systemctl",
+                &["--user", "list-timers", "--all", "--output=json"],
+                SHORT,
+            )
+            .await?;
+        let v: serde_json::Value =
+            serde_json::from_str(out.stdout.trim()).unwrap_or(serde_json::Value::Array(vec![]));
+        let now_us = u64::try_from(Local::now().timestamp_micros()).unwrap_or(0);
+        let mut found = Vec::new();
+        for t in v.as_array().into_iter().flatten() {
+            let Some(unit) = t["unit"].as_str().filter(|u| u.starts_with(TIMER_PREFIX)) else {
+                continue;
+            };
+            let next = t["next"].as_u64().unwrap_or(0);
+            if next == 0 {
+                continue;
+            }
+            let desc = self
+                .runner
+                .run(
+                    "systemctl",
+                    &["--user", "show", "-p", "Description", "--value", unit],
+                    SHORT,
+                )
+                .await?;
+            let label = desc.stdout.trim().to_owned();
+            found.push((
+                unit.to_owned(),
+                if label.is_empty() {
+                    "Timer".into()
+                } else {
+                    label
+                },
+                next.saturating_sub(now_us) / 1_000_000,
+            ));
+        }
+        found.sort_by_key(|(_, _, left)| *left);
+        Ok(found)
+    }
+
+    // ----- system -----
+
+    #[tool(
+        description = "Battery, memory, disk space and uptime of this computer.",
+        annotations(read_only_hint = true)
+    )]
+    async fn system_status(&self) -> ToolResult {
+        report(self.status_impl().await)
+    }
+
+    async fn status_impl(&self) -> Result<String> {
+        let mut parts = Vec::new();
+        if let Ok(list) = self.runner.run("upower", &["-e"], SHORT).await
+            && let Some(bat) = list.stdout.lines().find(|l| l.contains("battery_BAT"))
+        {
+            let info = self
+                .runner
+                .run("upower", &["-i", bat.trim()], SHORT)
+                .await?;
+            if let Some(pct) = parse::colon_value(&info.stdout, "percentage") {
+                let state = parse::colon_value(&info.stdout, "state").unwrap_or("unknown");
+                let mut s = format!("battery {pct} and {state}");
+                let eta = parse::colon_value(&info.stdout, "time to empty")
+                    .or_else(|| parse::colon_value(&info.stdout, "time to full"));
+                if let Some(t) = eta {
+                    let _ = write!(s, " ({t} left)");
+                }
+                parts.push(s);
+            }
+        }
+        if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
+            let kb = |k: &str| {
+                parse::colon_value(&mem, k)
+                    .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+            };
+            if let (Some(total), Some(avail)) = (kb("MemTotal"), kb("MemAvailable")) {
+                #[allow(clippy::cast_precision_loss)]
+                parts.push(format!(
+                    "{:.1} of {:.1} GB memory free",
+                    avail as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0
+                ));
+            }
+        }
+        let home = self.home.to_string_lossy().into_owned();
+        if let Ok(df) = self.runner.run("df", &["-Ph", &home], SHORT).await
+            && let Some(line) = df.stdout.lines().nth(1)
+        {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 4 {
+                parts.push(format!("{} of {} disk free", f[3], f[1]));
+            }
+        }
+        if let Ok(up) = std::fs::read_to_string("/proc/uptime")
+            && let Some(secs) = up
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let mins = (secs as u64 / 60) * 60;
+            parts.push(format!("up {}", parse::human_duration(mins.max(60))));
+        }
+        if parts.is_empty() {
+            bail!("Could not read the system status.");
+        }
+        let mut s = parts.join(", ");
+        if let Some(first) = s.get(..1) {
+            s = first.to_uppercase() + &s[1..];
+        }
+        Ok(format!("{s}."))
+    }
+
+    #[tool(
+        description = "Lock the screen, or suspend, log out, reboot or shut down. Everything except lock asks the user to click Allow first.",
+        annotations(destructive_hint = true)
+    )]
+    async fn power(&self, Parameters(a): Parameters<PowerArgs>) -> ToolResult {
+        report(self.power_impl(a.action).await)
+    }
+
+    async fn power_impl(&self, op: PowerOp) -> Result<String> {
+        if op == PowerOp::Lock {
+            let out = self
+                .runner
+                .run("loginctl", &["lock-session"], SHORT)
+                .await?;
+            return if out.success {
+                Ok("Locked.".into())
+            } else {
+                bail!("Could not lock: {}", out.reason())
+            };
+        }
+        let (what, cmd, said) = match op {
+            PowerOp::Suspend => (
+                "Suspend (sleep) the computer",
+                "systemctl suspend",
+                "Going to sleep in 3 seconds.",
+            ),
+            PowerOp::Logout => (
+                "Log out of Hyprland (unsaved work in open apps is lost)",
+                "hyprctl dispatch 'hl.dsp.exit()'",
+                "Logging out in 3 seconds.",
+            ),
+            PowerOp::Reboot => (
+                "Restart the computer",
+                "systemctl reboot",
+                "Restarting in 3 seconds.",
+            ),
+            PowerOp::Shutdown => (
+                "Shut down the computer",
+                "systemctl poweroff",
+                "Shutting down in 3 seconds.",
+            ),
+            PowerOp::Lock => unreachable!("handled above"),
+        };
+        self.confirm(what).await?;
+        // Fixed command text only, delayed so the spoken reply can finish first.
+        self.runner
+            .spawn_detached("sh", &["-c", &format!("sleep 3; exec {cmd}")])?;
+        Ok(said.into())
+    }
+
+    #[tool(
+        description = "Run a shell command when no other tool can do the job. The user sees the exact command and must click Allow. Keep it short; it is stopped after 9 seconds.",
+        annotations(destructive_hint = true, open_world_hint = true)
+    )]
+    async fn run_command(&self, Parameters(a): Parameters<CommandArgs>) -> ToolResult {
+        report(
+            async {
+                let cmd = a.command.trim();
+                if cmd.is_empty() {
+                    bail!("No command given.");
+                }
+                self.confirm(&format!("Run: {}", clip(cmd, 300))).await?;
+                let home = self.home.to_string_lossy().into_owned();
+                let script = format!("cd \"$1\" && {cmd}");
+                let out = self
+                    .runner
+                    .run(
+                        "sh",
+                        &["-c", &script, "sh", &home],
+                        Duration::from_secs(COMMAND_SECS),
+                    )
+                    .await?;
+                let text = format!(
+                    "{}{}",
+                    out.stdout,
+                    if out.stderr.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", out.stderr)
+                    }
+                );
+                let body = if text.trim().is_empty() {
+                    "(no output)".to_owned()
+                } else {
+                    tail(&text, 1500)
+                };
+                Ok(format!(
+                    "{}\n{body}",
+                    if out.success {
+                        "Done."
+                    } else {
+                        "The command failed."
+                    }
+                ))
+            }
+            .await,
+        )
+    }
+
+    // ----- memory -----
+
+    #[tool(
+        description = "Remember something the user tells you to remember, or recall saved notes (optionally matching some words)."
+    )]
+    async fn notes(&self, Parameters(a): Parameters<NotesArgs>) -> ToolResult {
+        report(self.notes_impl(a))
+    }
+
+    fn notes_impl(&self, a: NotesArgs) -> Result<String> {
+        let file = self.data_dir.join("notes.md");
+        match a.action {
+            NotesOp::Remember => {
+                let text = a
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| anyhow!("Say what to remember."))?;
+                let one_line = text.replace(['\n', '\r'], " ");
+                std::fs::create_dir_all(&self.data_dir)
+                    .with_context(|| format!("creating {}", self.data_dir.display()))?;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&file)
+                    .with_context(|| format!("opening {}", file.display()))?;
+                use std::io::Write;
+                writeln!(
+                    f,
+                    "- {} — {one_line}",
+                    Local::now().format("%Y-%m-%d %H:%M")
+                )?;
+                Ok("I'll remember that.".into())
+            }
+            NotesOp::Recall => {
+                let all = std::fs::read_to_string(&file).unwrap_or_default();
+                let lines: Vec<&str> = all.lines().filter(|l| l.starts_with("- ")).collect();
+                if lines.is_empty() {
+                    return Ok("You have not asked me to remember anything yet.".into());
+                }
+                let words: Vec<String> = a
+                    .text
+                    .as_deref()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter(|w| w.len() >= 3)
+                    .map(str::to_lowercase)
+                    .collect();
+                let picked: Vec<&str> = if words.is_empty() {
+                    lines.iter().rev().take(10).rev().copied().collect()
+                } else {
+                    lines
+                        .iter()
+                        .filter(|l| words.iter().any(|w| l.to_lowercase().contains(w)))
+                        .copied()
+                        .collect()
+                };
+                if picked.is_empty() {
+                    return Ok("Nothing saved matches that.".into());
+                }
+                Ok(picked
+                    .iter()
+                    .map(|l| l.trim_start_matches("- "))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+    }
+}
+
+// Use the router built once in `new`, rather than the macro's default of
+// rebuilding it on every request.
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Hands {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            // Not `from_build_env()`: that expands inside rmcp and reports "rmcp".
+            .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Tools for this Linux (Hyprland) desktop. Prefer the specific tool for a job; use run_command only when \
+                 nothing else fits. Destructive actions show the user an Allow/Deny prompt: if a tool says it was not \
+                 allowed, tell the user plainly and do not retry. Tool replies are already short spoken sentences."
+                    .to_string(),
+            )
+    }
+}

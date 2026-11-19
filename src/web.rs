@@ -1,0 +1,230 @@
+//! Free, keyless web lookups: weather from Open-Meteo and short encyclopedia
+//! answers from Wikipedia. Only the place or topic the user asked about is
+//! sent. Fetching and formatting are split so formatting is tested offline.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
+
+use crate::parse::weather_code;
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+/// Wikipedia asks API clients to identify themselves; no personal data here.
+const USER_AGENT: &str = concat!(
+    "linux-hands/",
+    env!("CARGO_PKG_VERSION"),
+    " (local voice assistant; https://github.com/SomeNobody21112/linux-hands)"
+);
+
+fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(TIMEOUT)
+        .build()
+        .context("building HTTP client")
+}
+
+async fn get_json(url: &str, query: &[(&str, &str)]) -> Result<Value> {
+    let resp = client()?
+        .get(url)
+        .query(query)
+        .send()
+        .await
+        .with_context(|| format!("could not reach {url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("{url} answered {status}"));
+    }
+    resp.json().await.context("reading the reply")
+}
+
+/// Current conditions plus today and tomorrow, as one spoken paragraph.
+pub async fn weather(place: &str) -> Result<String> {
+    let geo = get_json(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        &[
+            ("name", place),
+            ("count", "1"),
+            ("language", "en"),
+            ("format", "json"),
+        ],
+    )
+    .await?;
+    let hit = geo["results"]
+        .get(0)
+        .ok_or_else(|| anyhow!("I could not find a place called '{place}'"))?;
+    let (lat, lon) = (hit["latitude"].to_string(), hit["longitude"].to_string());
+    let forecast = get_json(
+        "https://api.open-meteo.com/v1/forecast",
+        &[
+            ("latitude", lat.as_str()),
+            ("longitude", lon.as_str()),
+            ("current", "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"),
+            ("daily", "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"),
+            ("forecast_days", "2"),
+            ("timezone", "auto"),
+        ],
+    )
+    .await?;
+    format_weather(hit, &forecast)
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64()
+}
+
+/// Format an Open-Meteo geocoding hit and forecast into one short paragraph.
+pub fn format_weather(place: &Value, f: &Value) -> Result<String> {
+    let name = place["name"].as_str().unwrap_or("there");
+    let region = place["admin1"]
+        .as_str()
+        .or_else(|| place["country"].as_str());
+    let label = region.map_or_else(|| name.to_owned(), |r| format!("{name}, {r}"));
+    let c = &f["current"];
+    let temp =
+        num(&c["temperature_2m"]).ok_or_else(|| anyhow!("the forecast had no temperature"))?;
+    let mut s = format!("{label}: {temp:.0}°C");
+    if let Some(feels) = num(&c["apparent_temperature"])
+        && (feels - temp).abs() >= 2.0
+    {
+        s += &format!(" (feels like {feels:.0}°C)");
+    }
+    if let Some(code) = c["weather_code"].as_i64() {
+        s += &format!(", {}", weather_code(code));
+    }
+    if let Some(h) = num(&c["relative_humidity_2m"]) {
+        s += &format!(", humidity {h:.0}%");
+    }
+    if let Some(w) = num(&c["wind_speed_10m"]) {
+        s += &format!(", wind {w:.0} km/h");
+    }
+    s.push('.');
+    let d = &f["daily"];
+    for (i, day) in ["Today", "Tomorrow"].iter().enumerate() {
+        let (Some(lo), Some(hi)) = (
+            num(&d["temperature_2m_min"][i]),
+            num(&d["temperature_2m_max"][i]),
+        ) else {
+            continue;
+        };
+        s += &format!(" {day} {lo:.0} to {hi:.0}°C");
+        if let Some(code) = d["weather_code"][i].as_i64() {
+            s += &format!(", {}", weather_code(code));
+        }
+        if let Some(p) = num(&d["precipitation_probability_max"][i]) {
+            s += &format!(", {p:.0}% chance of rain");
+        }
+        s.push('.');
+    }
+    Ok(s)
+}
+
+/// A Wikipedia language code is 2–3 lowercase letters (en, ta, hi…).
+#[must_use]
+pub fn valid_lang(lang: &str) -> bool {
+    (2..=3).contains(&lang.len()) && lang.chars().all(|c| c.is_ascii_lowercase())
+}
+
+/// The lead of the best-matching Wikipedia article, in the given language.
+pub async fn lookup(topic: &str, lang: &str) -> Result<String> {
+    if !valid_lang(lang) {
+        return Err(anyhow!("'{lang}' is not a Wikipedia language code"));
+    }
+    let base = format!("https://{lang}.wikipedia.org");
+    let search = get_json(
+        &format!("{base}/w/api.php"),
+        &[
+            ("action", "opensearch"),
+            ("search", topic),
+            ("limit", "1"),
+            ("namespace", "0"),
+            ("format", "json"),
+        ],
+    )
+    .await?;
+    let title = search[1][0]
+        .as_str()
+        .ok_or_else(|| anyhow!("Wikipedia has no article about '{topic}'"))?
+        .to_owned();
+    let mut url = reqwest::Url::parse(&format!("{base}/api/rest_v1/page/summary/"))?;
+    // Push the title as one path segment so a '/' or '?' in it is escaped, not interpreted.
+    url.path_segments_mut()
+        .map_err(|()| anyhow!("bad base URL"))?
+        .pop_if_empty()
+        .push(&title.replace(' ', "_"));
+    let summary = get_json(url.as_str(), &[]).await?;
+    format_summary(&summary)
+}
+
+/// Keep the lead short enough to speak: whole sentences, at most ~600 chars.
+pub fn format_summary(summary: &Value) -> Result<String> {
+    if summary["type"].as_str() == Some("disambiguation") {
+        let title = summary["title"].as_str().unwrap_or("That");
+        return Err(anyhow!(
+            "'{title}' could mean several things; ask about something more specific"
+        ));
+    }
+    let extract = summary["extract"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("that article has no summary"))?;
+    let title = summary["title"].as_str().unwrap_or_default();
+    let mut out = String::new();
+    for sentence in extract.split_inclusive(". ") {
+        if !out.is_empty() && out.len() + sentence.len() > 600 {
+            break;
+        }
+        out.push_str(sentence);
+    }
+    let out = out.trim();
+    Ok(if title.is_empty() {
+        out.to_owned()
+    } else {
+        format!("{title}: {out} (Source: Wikipedia)")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn weather_reads_like_a_sentence() {
+        // Shapes taken from real Open-Meteo replies.
+        let place = json!({"name":"Chennai","country":"India","admin1":"Tamil Nadu","latitude":13.08784,"longitude":80.27847});
+        let f = json!({
+            "current": {"temperature_2m":26.0,"apparent_temperature":29.9,"relative_humidity_2m":74,"weather_code":3,"wind_speed_10m":3.2},
+            "daily": {"temperature_2m_max":[31.9,32.1],"temperature_2m_min":[24.0,21.4],"precipitation_probability_max":[4,0],"weather_code":[3,61]}
+        });
+        assert_eq!(
+            format_weather(&place, &f).unwrap(),
+            "Chennai, Tamil Nadu: 26°C (feels like 30°C), overcast, humidity 74%, wind 3 km/h. \
+             Today 24 to 32°C, overcast, 4% chance of rain. Tomorrow 21 to 32°C, light rain, 0% chance of rain."
+        );
+        assert!(format_weather(&place, &json!({})).is_err());
+    }
+
+    #[test]
+    fn summaries_are_trimmed_to_whole_sentences() {
+        let long = "First sentence here. ".repeat(60);
+        let s =
+            format_summary(&json!({"type":"standard","title":"Thing","extract": long})).unwrap();
+        assert!(s.starts_with("Thing: First sentence here."));
+        assert!(s.ends_with("here. (Source: Wikipedia)"), "{s}");
+        assert!(s.len() < 700, "{}", s.len());
+        let d = format_summary(&json!({"type":"disambiguation","title":"Mercury","extract":"x"}))
+            .unwrap_err();
+        assert!(d.to_string().contains("several things"));
+        assert!(format_summary(&json!({"type":"standard","extract":""})).is_err());
+    }
+
+    #[test]
+    fn language_codes_are_validated() {
+        assert!(valid_lang("en"));
+        assert!(valid_lang("ta"));
+        assert!(!valid_lang("evil.com/"));
+        assert!(!valid_lang("EN"));
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "linux-hands"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "MCP server that gives a voice assistant fast, typed, confirm-gated control of a Linux (Hyprland) desktop"
+repository = "https://github.com/SomeNobody21112/linux-hands"
+keywords = ["mcp", "hyprland", "voice-assistant", "linux", "desktop"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+reqwest = { version = "0.13", features = ["json", "query"] }
+rmcp = { version = "3.11", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "signal", "io-util", "io-std", "fs", "sync"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+lto = "thin"
+strip = true
