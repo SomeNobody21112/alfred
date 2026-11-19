@@ -1,0 +1,16 @@
+[Unit]
+Description=linux-hands MCP server (voice control of the desktop)
+Documentation=https://github.com/SomeNobody21112/linux-hands
+# Needs the Wayland/Hyprland session variables, so start with the desktop.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/linux-hands serve
+# Uncomment and set your city so "what's the weather" needs no place name.
+#Environment=LINUX_HANDS_HOME_CITY=Chennai
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
