@@ -131,9 +131,36 @@ pub async fn lookup(topic: &str, lang: &str) -> Result<String> {
     if !valid_lang(lang) {
         return Err(anyhow!("'{lang}' is not a Wikipedia language code"));
     }
+    let (lang, title) = match search(topic, lang).await? {
+        Some(t) => (lang, t),
+        // People say "Chennai", not "சென்னை": find the English article and
+        // follow its interlanguage link, or settle for English.
+        None if lang != "en" => {
+            let en = search(topic, "en")
+                .await?
+                .ok_or_else(|| anyhow!("Wikipedia has no article about '{topic}'"))?;
+            match translated_title(&en, lang).await? {
+                Some(t) => (lang, t),
+                None => ("en", en),
+            }
+        }
+        None => return Err(anyhow!("Wikipedia has no article about '{topic}'")),
+    };
     let base = format!("https://{lang}.wikipedia.org");
-    let search = get_json(
-        &format!("{base}/w/api.php"),
+    let mut url = reqwest::Url::parse(&format!("{base}/api/rest_v1/page/summary/"))?;
+    // Push the title as one path segment so a '/' or '?' in it is escaped, not interpreted.
+    url.path_segments_mut()
+        .map_err(|()| anyhow!("bad base URL"))?
+        .pop_if_empty()
+        .push(&title.replace(' ', "_"));
+    let summary = get_json(url.as_str(), &[]).await?;
+    format_summary(&summary)
+}
+
+/// The title of the best-matching article in one language's Wikipedia.
+async fn search(topic: &str, lang: &str) -> Result<Option<String>> {
+    let found = get_json(
+        &format!("https://{lang}.wikipedia.org/w/api.php"),
         &[
             ("action", "opensearch"),
             ("search", topic),
@@ -143,18 +170,31 @@ pub async fn lookup(topic: &str, lang: &str) -> Result<String> {
         ],
     )
     .await?;
-    let title = search[1][0]
+    Ok(found[1][0].as_str().map(str::to_owned))
+}
+
+/// The same article's title in another language, via English Wikipedia's langlinks.
+async fn translated_title(en_title: &str, lang: &str) -> Result<Option<String>> {
+    let r = get_json(
+        "https://en.wikipedia.org/w/api.php",
+        &[
+            ("action", "query"),
+            ("titles", en_title),
+            ("prop", "langlinks"),
+            ("lllang", lang),
+            ("redirects", "1"),
+            ("format", "json"),
+            ("formatversion", "2"),
+        ],
+    )
+    .await?;
+    Ok(langlink(&r))
+}
+
+fn langlink(r: &Value) -> Option<String> {
+    r["query"]["pages"][0]["langlinks"][0]["title"]
         .as_str()
-        .ok_or_else(|| anyhow!("Wikipedia has no article about '{topic}'"))?
-        .to_owned();
-    let mut url = reqwest::Url::parse(&format!("{base}/api/rest_v1/page/summary/"))?;
-    // Push the title as one path segment so a '/' or '?' in it is escaped, not interpreted.
-    url.path_segments_mut()
-        .map_err(|()| anyhow!("bad base URL"))?
-        .pop_if_empty()
-        .push(&title.replace(' ', "_"));
-    let summary = get_json(url.as_str(), &[]).await?;
-    format_summary(&summary)
+        .map(str::to_owned)
 }
 
 /// Keep the lead short enough to speak: whole sentences, at most ~600 chars.
@@ -218,6 +258,15 @@ mod tests {
             .unwrap_err();
         assert!(d.to_string().contains("several things"));
         assert!(format_summary(&json!({"type":"standard","extract":""})).is_err());
+    }
+
+    #[test]
+    fn langlinks_reply_yields_the_translated_title() {
+        // Real shape of en.wikipedia's prop=langlinks reply (formatversion=2).
+        let r = json!({"query":{"pages":[{"pageid":1,"title":"Chennai","langlinks":[{"lang":"ta","title":"சென்னை"}]}]}});
+        assert_eq!(langlink(&r).as_deref(), Some("சென்னை"));
+        let none = json!({"query":{"pages":[{"pageid":1,"title":"Obscure"}]}});
+        assert_eq!(langlink(&none), None);
     }
 
     #[test]

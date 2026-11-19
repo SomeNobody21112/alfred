@@ -1,5 +1,5 @@
 //! End-to-end: the real HTTP server, driven by raw JSON-RPC the way Fono's MCP
-//! client drives it (initialize, session header, tools/list, tools/call), with a
+//! client drives it (initialize, tools/list, tools/call), with a
 //! fake runner so no desktop is needed. Runs in CI.
 
 use std::sync::Arc;
@@ -64,7 +64,6 @@ fn rpc_reply(content_type: &str, body: &str) -> Value {
 struct Session {
     http: reqwest::Client,
     url: String,
-    id: String,
     next: u64,
 }
 
@@ -85,13 +84,11 @@ impl Session {
             "initialize failed: {}",
             resp.status()
         );
-        let id = resp
-            .headers()
-            .get("mcp-session-id")
-            .expect("server must issue a session id")
-            .to_str()
-            .unwrap()
-            .to_owned();
+        // Stateless: no session to leak (Fono never DELETEs its sessions).
+        assert!(
+            resp.headers().get("mcp-session-id").is_none(),
+            "server must not keep sessions"
+        );
         let ct = resp
             .headers()
             .get("content-type")
@@ -104,7 +101,6 @@ impl Session {
         let resp = http
             .post(url)
             .header("Accept", "application/json, text/event-stream")
-            .header("Mcp-Session-Id", &id)
             .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .send()
             .await
@@ -117,7 +113,6 @@ impl Session {
         Self {
             http,
             url: url.to_owned(),
-            id,
             next: 1,
         }
     }
@@ -128,7 +123,6 @@ impl Session {
             .http
             .post(&self.url)
             .header("Accept", "application/json, text/event-stream")
-            .header("Mcp-Session-Id", &self.id)
             .json(&json!({"jsonrpc":"2.0","id":self.next,"method":method,"params":params}))
             .send()
             .await

@@ -54,6 +54,11 @@ pub async fn serve_http(
 ) -> Result<()> {
     let config = StreamableHttpServerConfig::default()
         .with_cancellation_token(shutdown.child_token())
+        // Fono opens a new session per call and never DELETEs it; rmcp stops
+        // idle workers but keeps their map entries, so sessions would pile up.
+        // Nothing here is per-session, so serve every request statelessly.
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
         .enforce_origin_validation();
     let service = StreamableHttpService::new(
         move || Ok(hands.clone()),
