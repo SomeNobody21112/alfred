@@ -452,7 +452,8 @@ class Dashboard(http.server.BaseHTTPRequestHandler):
         # Only this page may tick items: a JSON body forces a CORS preflight we never
         # answer, and a foreign Origin is refused, so other websites can't write here.
         origin = self.headers.get("Origin", "")
-        if (self.path not in ("/todo/done", "/deep-sleep") or self.headers.get("Content-Type") != "application/json"
+        # get_content_type() drops parameters: Quickshell sends "application/json;charset=UTF-8".
+        if (self.path not in ("/todo/done", "/deep-sleep") or self.headers.get_content_type() != "application/json"
                 or origin not in ("", f"http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")):
             self.send_error(403)
             return
