@@ -29,7 +29,7 @@ async fn start() -> Server {
         .unwrap()
         .as_nanos();
     let data_dir = std::env::temp_dir().join(format!("linux-hands-it-{}-{n}", std::process::id()));
-    let home = std::env::temp_dir();
+    let home = data_dir.clone(); // own home per server: todo.json and ~/Projects stay private to the test
     let hands = Hands::new(
         Runner::Fake(fake.clone()),
         data_dir.clone(),
@@ -177,12 +177,16 @@ async fn lists_every_tool_with_a_schema() {
             "open",
             "open_app",
             "power",
+            "read_file",
             "read_screen",
+            "recall_work",
             "run_command",
             "screenshot",
+            "start_claude",
             "switch_workspace",
             "system_status",
             "timer",
+            "todo",
             "volume",
             "weather",
             "web_search",
@@ -408,6 +412,71 @@ async fn notes_round_trip() {
 }
 
 #[tokio::test]
+async fn todo_add_list_done() {
+    let s = start().await;
+    let mut c = Session::open(&s.url).await;
+    let (text, _) = c.tool("todo", json!({"action":"list"})).await;
+    assert!(text.contains("empty"), "{text}");
+    c.tool("todo", json!({"action":"add","text":"buy milk"})).await;
+    c.tool("todo", json!({"action":"add","text":"email the HPE recruiter"})).await;
+    c.tool("todo", json!({"action":"add","text":"fix wake word"})).await;
+    let (text, _) = c.tool("todo", json!({"action":"done","text":"2"})).await;
+    assert!(text.contains("email the HPE recruiter"), "{text}");
+    let (text, _) = c.tool("todo", json!({"action":"done","text":"wake word"})).await;
+    assert!(text.contains("fix wake word"), "{text}");
+    let (text, err) = c.tool("todo", json!({"action":"done","text":"9"})).await;
+    assert!(err && text.contains("Nothing open"), "{text}");
+    let (text, _) = c.tool("todo", json!({"action":"list"})).await;
+    assert_eq!(text, "1. buy milk");
+    let (text, _) = c.tool("recall_work", json!({})).await;
+    assert!(text.starts_with("To-do list:\n1. buy milk"), "{text}");
+    // Same file and format as the Quickshell sidebar's To Do tab.
+    let file = s.data_dir.join(".local/state/quickshell/user/todo.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!([{"content":"buy milk","done":false},
+               {"content":"email the HPE recruiter","done":true},
+               {"content":"fix wake word","done":true}])
+    );
+    // A list we can't parse is reported, never overwritten.
+    std::fs::write(&file, "{oops").unwrap();
+    let (text, err) = c.tool("todo", json!({"action":"add","text":"x"})).await;
+    assert!(err && text.contains("not a valid to-do list"), "{text}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{oops");
+}
+
+#[tokio::test]
+async fn start_claude_opens_code_and_kitty() {
+    let s = start().await;
+    let mut c = Session::open(&s.url).await;
+    let proj = s.data_dir.join("Projects").join(format!("Hands-Proj-{}", std::process::id()));
+    std::fs::create_dir_all(&proj).unwrap();
+    let want = format!("hands proj {}", std::process::id());
+    let (text, err) = c
+        .tool("start_claude", json!({"project": want, "task":"fix the tests"}))
+        .await;
+    std::fs::remove_dir_all(&proj).unwrap();
+    assert!(!err, "{text}");
+    let calls = s.fake.calls();
+    let d = proj.display();
+    assert_eq!(calls[0], format!("code {d}"));
+    assert!(
+        calls[1].starts_with(&format!("kitty --directory {d} --title Claude: Hands-Proj-"))
+            && calls[1].contains(" claude --settings ")
+            && calls[1].ends_with("claude-hooks.json fix the tests"),
+        "{}",
+        calls[1]
+    );
+    let hooks = std::fs::read_to_string(s.data_dir.join("claude-hooks.json")).unwrap();
+    assert!(hooks.contains("\"Stop\"") && hooks.contains("alfred-claude-hook"), "{hooks}");
+    let (text, _) = c.tool("recall_work", json!({})).await;
+    assert!(text.contains("started Hands-Proj-") && text.contains("fix the tests"), "{text}");
+    let (text, err) = c.tool("start_claude", json!({"project":"no such thing zzq"})).await;
+    assert!(err && text.contains("can't find"), "{text}");
+}
+
+#[tokio::test]
 async fn bad_arguments_are_explained_not_crashed() {
     let s = start().await;
     let mut c = Session::open(&s.url).await;
@@ -467,4 +536,25 @@ async fn browser_origins_and_foreign_hosts_are_refused() {
         "DNS-rebinding Host must be refused: {}",
         rebinding.status()
     );
+}
+
+#[tokio::test]
+async fn read_file_reads_lists_and_refuses_secrets() {
+    let s = start().await;
+    let mut c = Session::open(&s.url).await;
+    let notes = s.data_dir.join("Documents");
+    std::fs::create_dir_all(notes.join("sub")).unwrap();
+    std::fs::write(notes.join("plan.txt"), "study DLCO chapter 3").unwrap();
+    std::fs::write(notes.join(".env"), "GROQ_API_KEY=x").unwrap();
+    std::fs::write(notes.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    let (text, err) = c.tool("read_file", json!({"target":"~/Documents/plan.txt"})).await;
+    assert!(!err && text == "study DLCO chapter 3", "{text}");
+    let (text, _) = c.tool("read_file", json!({"target":"~/Documents"})).await;
+    assert!(text.contains("3 item(s)") && text.contains("sub/") && !text.contains(".env"), "{text}");
+    let (text, err) = c.tool("read_file", json!({"target":"~/Documents/.env"})).await;
+    assert!(err && text.contains("keys or passwords"), "{text}");
+    let (text, err) = c.tool("read_file", json!({"target":"~/Documents/blob.bin"})).await;
+    assert!(err && text.contains("not a text file"), "{text}");
+    let (text, err) = c.tool("read_file", json!({"target":"~/nope.txt"})).await;
+    assert!(err && text.contains("does not exist"), "{text}");
 }

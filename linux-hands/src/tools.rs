@@ -345,6 +345,34 @@ pub struct NotesArgs {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoOp {
+    #[serde(alias = "remember", alias = "new")]
+    Add,
+    #[serde(alias = "show", alias = "read")]
+    List,
+    #[serde(alias = "complete", alias = "tick", alias = "remove", alias = "delete")]
+    Done,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TodoArgs {
+    pub action: TodoOp,
+    /// For add: one item. For done: its number on the list, or words from it.
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClaudeArgs {
+    /// Project folder name as the user said it (e.g. "alfred", "llama cpp"), or a path.
+    pub project: String,
+    /// What Claude should do, in the user's words. Leave empty to just open Claude there.
+    #[serde(default)]
+    pub task: Option<String>,
+}
+
 // ---------- the server ----------
 
 #[derive(Clone)]
@@ -1581,6 +1609,63 @@ impl Hands {
         )
     }
 
+    #[tool(
+        description = "Read a text file, or list what is in a folder, anywhere on this computer (paths may start with ~). Secret files such as SSH keys and API-key files are refused.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_file(&self, Parameters(a): Parameters<OpenArgs>) -> ToolResult {
+        report(self.read_file_impl(&a.target))
+    }
+
+    fn read_file_impl(&self, target: &str) -> Result<String> {
+        let t = target.trim();
+        if t.is_empty() {
+            bail!("Say which file or folder.");
+        }
+        let path = match t.strip_prefix('~') {
+            Some(rest) => self.home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(t),
+        };
+        let path = std::fs::canonicalize(&path).map_err(|_| anyhow!("{} does not exist.", path.display()))?;
+        // Whatever is read goes to the cloud model, so keys and credentials stay out.
+        let p = path.to_string_lossy().to_lowercase();
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ["/.ssh", "/.gnupg", "/.password-store", "/.local/share/keyrings", "/.mozilla", "/.config/brave", "/.config/google-chrome"]
+            .iter()
+            .any(|d| p.contains(d))
+            || name.starts_with(".env")
+            || ["secret", "credential", "token", "api_key", "apikey", "notify.env", "id_rsa", "id_ed25519", ".pem", ".key", "shadow"]
+                .iter()
+                .any(|w| name.contains(w))
+        {
+            bail!("I won't read {}: it looks like it holds keys or passwords.", path.display());
+        }
+        if path.is_dir() {
+            let mut names: Vec<String> = std::fs::read_dir(&path)?
+                .flatten()
+                .map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{n}/") } else { n }
+                })
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            let total = names.len();
+            names.truncate(60);
+            return Ok(format!(
+                "{} holds {total} item(s){}:\n{}",
+                path.display(),
+                if total > 60 { ", first 60 shown" } else { "" },
+                names.join("\n")
+            ));
+        }
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            bail!("{} is not a text file; I can open it instead.", path.display());
+        }
+        Ok(clip(&String::from_utf8_lossy(&bytes), 6000))
+    }
+
     // ----- memory -----
 
     #[tool(
@@ -1650,6 +1735,285 @@ impl Hands {
             }
         }
     }
+
+    #[tool(
+        description = "The user's to-do list (the same one as the To Do tab in their desktop sidebar): add an item as they dictate it (one call per item), list what is still open, or tick an item off by its number or words."
+    )]
+    async fn todo(&self, Parameters(a): Parameters<TodoArgs>) -> ToolResult {
+        report(self.todo_impl(a))
+    }
+
+    /// The desktop sidebar's list (Quickshell ii): a JSON array of {"content", "done"}.
+    fn todo_file(&self) -> PathBuf {
+        std::env::var_os("LINUX_HANDS_TODO_FILE").map_or_else(
+            || self.home.join(".local/state/quickshell/user/todo.json"),
+            PathBuf::from,
+        )
+    }
+
+    fn todo_impl(&self, a: TodoArgs) -> Result<String> {
+        let file = self.todo_file();
+        let mut raw: Vec<serde_json::Value> = match std::fs::read_to_string(&file) {
+            Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s)
+                // Never overwrite a list we can't read: that would wipe the user's to-dos.
+                .with_context(|| format!("{} is not a valid to-do list", file.display()))?,
+            _ => Vec::new(),
+        };
+        let mut items: Vec<(bool, String)> = raw
+            .iter()
+            .map(|v| (v["done"] == true, v["content"].as_str().unwrap_or("").to_owned()))
+            .collect();
+        let open: Vec<usize> = (0..items.len()).filter(|&i| !items[i].0).collect();
+        let text = a.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let mut save = |items: &[(bool, String)]| -> Result<()> {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            }
+            raw.resize_with(items.len(), || serde_json::json!({}));
+            for (v, (done, t)) in raw.iter_mut().zip(items) {
+                if !v.is_object() {
+                    *v = serde_json::json!({});
+                }
+                v["content"] = serde_json::json!(t);
+                v["done"] = serde_json::json!(done);
+            }
+            std::fs::write(&file, serde_json::to_string(&raw)?)
+                .with_context(|| format!("writing {}", file.display()))
+        };
+        match a.action {
+            TodoOp::Add => {
+                let t = text.ok_or_else(|| anyhow!("Say what to add."))?;
+                items.push((false, t.replace(['\n', '\r'], " ")));
+                save(&items)?;
+                Ok(format!("Added. {} open on the list.", open.len() + 1))
+            }
+            TodoOp::List => {
+                if open.is_empty() {
+                    return Ok("The to-do list is empty.".into());
+                }
+                Ok(open
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &i)| format!("{}. {}", n + 1, items[i].1))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            TodoOp::Done => {
+                let t = text.ok_or_else(|| anyhow!("Say which item is done."))?;
+                let pick = match t.trim_start_matches('#').parse::<usize>() {
+                    Ok(n) => n.checked_sub(1).and_then(|n| open.get(n)).copied(),
+                    Err(_) => {
+                        let words: Vec<String> = t
+                            .split_whitespace()
+                            .filter(|w| w.len() >= 3)
+                            .map(str::to_lowercase)
+                            .collect();
+                        open.iter().copied().find(|&i| {
+                            let item = items[i].1.to_lowercase();
+                            !words.is_empty() && words.iter().all(|w| item.contains(w))
+                        })
+                    }
+                };
+                let i = pick.ok_or_else(|| anyhow!("Nothing open on the list matches '{t}'."))?;
+                items[i].0 = true;
+                save(&items)?;
+                Ok(format!("Ticked off: {}.", items[i].1))
+            }
+        }
+    }
+
+    #[tool(
+        description = "What the user has been working on: open to-dos, recent notes, Claude Code jobs you started and whether they finished, and what each recent Claude Code session was started for. Call it when the user greets you, asks what is next or what they were doing, so you can ask one specific, useful question.",
+        annotations(read_only_hint = true)
+    )]
+    async fn recall_work(&self) -> ToolResult {
+        report(self.recall_impl())
+    }
+
+    fn recall_impl(&self) -> Result<String> {
+        let mut out = String::new();
+        let todo = self.todo_impl(TodoArgs {
+            action: TodoOp::List,
+            text: None,
+        })?;
+        let _ = writeln!(out, "To-do list:\n{todo}");
+        for (title, name) in [("Recent notes", "notes.md"), ("Claude jobs", "claude_jobs.md")] {
+            let all = std::fs::read_to_string(self.data_dir.join(name)).unwrap_or_default();
+            let lines: Vec<&str> = all.lines().filter(|l| l.starts_with("- ")).collect();
+            if !lines.is_empty() {
+                let _ = writeln!(out, "\n{title}:");
+                for l in &lines[lines.len().saturating_sub(5)..] {
+                    let _ = writeln!(out, "{}", l.trim_start_matches("- "));
+                }
+            }
+        }
+        let sessions = recent_claude_sessions(&self.home.join(".claude/projects"), 6);
+        if !sessions.is_empty() {
+            let _ = writeln!(out, "\nRecent Claude Code sessions (newest first):\n{}", sessions.join("\n"));
+        }
+        Ok(out.trim_end().to_owned())
+    }
+
+    #[tool(
+        description = "Open a project in VS Code and start Claude Code in a terminal there, optionally on a task. You will be told, and the user gets a WhatsApp message, when Claude finishes."
+    )]
+    async fn start_claude(&self, Parameters(a): Parameters<ClaudeArgs>) -> ToolResult {
+        report(self.start_claude_impl(a))
+    }
+
+    fn start_claude_impl(&self, a: ClaudeArgs) -> Result<String> {
+        let dir = find_project(&self.home, &a.project)?;
+        let name = dir
+            .file_name()
+            .map_or_else(|| dir.display().to_string(), |f| f.to_string_lossy().into_owned());
+        let task = a.task.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        std::fs::create_dir_all(&self.data_dir)
+            .with_context(|| format!("creating {}", self.data_dir.display()))?;
+        // Hooks go in through --settings, so only sessions Alfred starts report back.
+        let hook = std::env::var("LINUX_HANDS_CLAUDE_HOOK").unwrap_or_else(|_| {
+            self.home.join(".local/bin/alfred-claude-hook").display().to_string()
+        });
+        let entry = serde_json::json!([{"hooks": [{"type": "command", "command": hook}]}]);
+        let hooks = self.data_dir.join("claude-hooks.json");
+        std::fs::write(
+            &hooks,
+            serde_json::json!({"hooks": {"Stop": entry, "Notification": entry}}).to_string(),
+        )
+        .with_context(|| format!("writing {}", hooks.display()))?;
+        let d = dir.to_string_lossy();
+        let h = hooks.to_string_lossy();
+        let title = format!("Claude: {name}");
+        self.runner.spawn_detached("code", &[&d])?;
+        let mut args = vec!["--directory", &d, "--title", &title, "claude", "--settings", &h];
+        if let Some(t) = task {
+            args.push(t);
+        }
+        self.runner.spawn_detached("kitty", &args)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.data_dir.join("claude_jobs.md"))?;
+        use std::io::Write;
+        writeln!(
+            f,
+            "- {} — started {name}: {}",
+            Local::now().format("%Y-%m-%d %H:%M"),
+            task.map_or("(no task, just opened)".into(), |t| t.replace(['\n', '\r'], " "))
+        )?;
+        Ok(match task {
+            Some(_) => format!("Claude is on it in {name}. I'll tell you when it's done."),
+            None => format!("Opened {name} in VS Code with Claude ready."),
+        })
+    }
+}
+
+/// Fold a name for matching: lowercase letters and digits only ("llama.cpp" = "llama cpp").
+fn fold(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// A path, or the best-matching folder one or two levels under ~/Projects.
+fn find_project(home: &Path, q: &str) -> Result<PathBuf> {
+    let q = q.trim();
+    let direct = match q.strip_prefix('~') {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(q),
+    };
+    if direct.is_absolute() && direct.is_dir() {
+        return Ok(direct);
+    }
+    let want = fold(q.strip_prefix("the ").unwrap_or(q));
+    if want.is_empty() {
+        bail!("Say which project.");
+    }
+    let subdirs = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut best: Option<(usize, PathBuf)> = None;
+    let root = home.join("Projects");
+    for (depth, d) in subdirs(&root)
+        .into_iter()
+        .flat_map(|d1| std::iter::once((0, d1.clone())).chain(subdirs(&d1).into_iter().map(|d2| (1, d2))))
+    {
+        let n = fold(&d.file_name().unwrap_or_default().to_string_lossy());
+        let base = if n == want {
+            0
+        } else if n.contains(&want) {
+            10 + n.len() - want.len()
+        } else if n.len() >= 4 && want.contains(&n) {
+            30 + want.len() - n.len()
+        } else {
+            continue;
+        };
+        let score = base + depth * 5;
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, d));
+        }
+    }
+    best.map(|(_, d)| d)
+        .ok_or_else(|| anyhow!("I can't find a project called '{q}' in ~/Projects."))
+}
+
+/// "Fri 11:48 · alfred: <first request>" for the newest Claude Code session files.
+fn recent_claude_sessions(projects: &Path, max: usize) -> Vec<String> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|p| std::fs::read_dir(p.path()).into_iter().flatten().flatten())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let week_ago = std::time::SystemTime::now() - Duration::from_secs(7 * 86400);
+    files
+        .into_iter()
+        .filter(|(t, _)| *t > week_ago)
+        .filter_map(|(t, p)| {
+            let (cwd, ask) = first_request(&p)?;
+            let when = chrono::DateTime::<Local>::from(t).format("%a %H:%M");
+            let proj = Path::new(&cwd).file_name()?.to_string_lossy().into_owned();
+            Some(format!("{when} · {proj}: {}", clip(&ask, 160)))
+        })
+        .take(max)
+        .collect()
+}
+
+/// The cwd and the first thing the user typed (the task) in one interactive session.
+/// Scripted `claude -p` runs (entrypoint "sdk-cli", e.g. session-summary hooks) are skipped.
+/// shortcut: reads only the first 512 KB, so a session opened with huge pastes may be skipped.
+fn first_request(path: &Path) -> Option<(String, String)> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(512 * 1024).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        if v["type"] != "user" || v["isMeta"] == true || v["entrypoint"] != "cli" {
+            return None;
+        }
+        let c = &v["message"]["content"];
+        let ask = c.as_str().map(str::to_owned).or_else(|| {
+            c.as_array()?
+                .iter()
+                .find(|p| p["type"] == "text")
+                .and_then(|p| p["text"].as_str().map(str::to_owned))
+        })?;
+        let ask = ask.trim();
+        // Skip tool results, slash-command echoes and system notices.
+        if ask.is_empty() || ask.starts_with('<') || ask.starts_with('[') {
+            return None;
+        }
+        Some((v["cwd"].as_str()?.to_owned(), ask.replace(['\n', '\r'], " ")))
+    })
 }
 
 // Use the router built once in `new`, rather than the macro's default of
@@ -1666,5 +2030,55 @@ impl ServerHandler for Hands {
                  allowed, tell the user plainly and do not retry. Tool replies are already short spoken sentences."
                     .to_string(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hands-unit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn first_request_skips_notices_and_scripted_runs() {
+        let d = scratch("transcript");
+        let p = d.join("s.jsonl");
+        let lines = [
+            "not json",
+            r#"{"type":"user","entrypoint":"cli","cwd":"/h/Projects/alfred","isMeta":true,"message":{"content":"hook context"}}"#,
+            r#"{"type":"user","entrypoint":"cli","cwd":"/h/Projects/alfred","message":{"content":"<command-name>/clear</command-name>"}}"#,
+            r#"{"type":"user","entrypoint":"cli","cwd":"/h/Projects/alfred","message":{"content":[{"type":"text","text":"fix the wake loop"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+            r#"{"type":"user","entrypoint":"cli","cwd":"/h/Projects/alfred","message":{"content":"good night"}}"#,
+        ];
+        std::fs::write(&p, lines.join("\n")).unwrap();
+        assert_eq!(
+            first_request(&p),
+            Some(("/h/Projects/alfred".into(), "fix the wake loop".into()))
+        );
+        let scripted = r#"{"type":"user","entrypoint":"sdk-cli","cwd":"/h/x","message":{"content":"Below is a conversation log"}}"#;
+        std::fs::write(&p, scripted).unwrap();
+        assert_eq!(first_request(&p), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_project_prefers_exact_then_shallow() {
+        let home = scratch("home");
+        for p in ["Projects/voice-agent/alfred", "Projects/oss/llama.cpp", "Projects/alfred-old"] {
+            std::fs::create_dir_all(home.join(p)).unwrap();
+        }
+        let got = |q: &str| find_project(&home, q).unwrap().strip_prefix(&home).unwrap().to_owned();
+        assert_eq!(got("alfred"), Path::new("Projects/voice-agent/alfred"));
+        assert_eq!(got("llama cpp"), Path::new("Projects/oss/llama.cpp"));
+        assert_eq!(got("the voice agent project"), Path::new("Projects/voice-agent"));
+        assert_eq!(got("~/Projects/oss"), Path::new("Projects/oss"));
+        assert!(find_project(&home, "zzz nothing").is_err());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
