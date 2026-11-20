@@ -558,3 +558,26 @@ async fn read_file_reads_lists_and_refuses_secrets() {
     let (text, err) = c.tool("read_file", json!({"target":"~/nope.txt"})).await;
     assert!(err && text.contains("does not exist"), "{text}");
 }
+
+#[tokio::test]
+async fn media_seeks_and_plays_a_named_song() {
+    let s = start().await;
+    s.fake.respond("playerctl -p playerctld metadata", Output::ok("Playing|Imagine Dragons|Believer\n"));
+    let mut c = Session::open(&s.url).await;
+    let (text, err) = c.tool("media", json!({"action":"rewind","seconds":"10"})).await;
+    assert!(!err && text == "Playing: Believer by Imagine Dragons.", "{text}");
+    let (_, err) = c.tool("media", json!({"action":"forward"})).await;
+    assert!(!err);
+    let (text, err) = c.tool("media", json!({"action":"play","song":"Loser by Tame Impala"})).await;
+    assert!(!err && text == "Starting Loser by Tame Impala on Spotify.", "{text}");
+    let calls = s.fake.calls();
+    assert_eq!(calls[0], "playerctl -p playerctld position 10-");
+    assert_eq!(calls[2], "playerctl -p playerctld position 10+");
+    assert_eq!(
+        &calls[4..],
+        [
+            "playerctl --all-players pause",
+            "env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify --uri=spotify:search:alfred-play:Loser+by+Tame+Impala",
+        ]
+    );
+}

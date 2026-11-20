@@ -173,11 +173,22 @@ pub enum MediaOp {
     #[serde(alias = "prev", alias = "back")]
     Previous,
     Stop,
+    #[serde(alias = "seek_forward", alias = "fast_forward", alias = "ahead")]
+    Forward,
+    #[serde(alias = "seek_back", alias = "backward", alias = "rewind_back")]
+    Rewind,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MediaArgs {
     pub action: MediaOp,
+    /// For forward/rewind: how many seconds to jump (default 10).
+    #[serde(default, deserialize_with = "lenient_u32")]
+    pub seconds: Option<u32>,
+    /// For play: a song (and artist) to play on Spotify, e.g. "Loser by Tame Impala".
+    /// Leave empty to resume what was playing.
+    #[serde(default)]
+    pub song: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
@@ -651,14 +662,44 @@ impl Hands {
     }
 
     #[tool(
-        description = "Control music and video playing in any app: play, pause, play_pause, next, previous, stop, or status (what is playing)."
+        description = "Control music and video in any app: play (resume, or play a named song), pause, play_pause, next, previous, stop, forward / rewind by some seconds, or status (what is playing)."
     )]
     async fn media(&self, Parameters(a): Parameters<MediaArgs>) -> ToolResult {
+        let song = a.song.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let (MediaOp::Play, Some(song)) = (a.action, song) {
+            return report(self.play_song(song).await);
+        }
+        if matches!(a.action, MediaOp::Forward | MediaOp::Rewind) {
+            let secs = a.seconds.unwrap_or(10).clamp(1, 3600);
+            let pos = format!("{secs}{}", if a.action == MediaOp::Forward { "+" } else { "-" });
+            return report(async {
+                let out = self.runner.run("playerctl", &["-p", "playerctld", "position", &pos], SHORT).await?;
+                if !out.success {
+                    bail!("Nothing to control: {}", out.reason());
+                }
+                self.media_impl(MediaOp::Status).await
+            }.await);
+        }
         report(self.media_impl(a.action).await)
+    }
+
+    /// Play a named song in the ad-free Spotify (spotify-adblock). The search URI
+    /// carries a marker that Alfred's Spicetify extension (alfred/spotify) turns into
+    /// "play the top track"; without the extension the search page is left to tap.
+    async fn play_song(&self, song: &str) -> Result<String> {
+        let _ = self.runner.run("playerctl", &["--all-players", "pause"], SHORT).await;
+        let song = song.replace(['/', '\n'], " ");
+        // What spotify-adblock.desktop runs. Not gtk-launch: it rewrites the URI to
+        // spotify:///search:… which Spotify ignores. A running Spotify gets it forwarded.
+        // Spotify cuts a search URI at its first space; the extension turns "+" back.
+        let uri = format!("--uri=spotify:search:alfred-play:{}", song.replace(' ', "+"));
+        self.runner.spawn_detached("env", &["LD_PRELOAD=/usr/lib/spotify-adblock.so", "spotify", &uri])?;
+        Ok(format!("Starting {song} on Spotify."))
     }
 
     async fn media_impl(&self, op: MediaOp) -> Result<String> {
         let verb = match op {
+            MediaOp::Forward | MediaOp::Rewind => None,
             MediaOp::Status => None,
             MediaOp::Play => Some("play"),
             MediaOp::Pause => Some("pause"),
@@ -668,7 +709,8 @@ impl Hands {
             MediaOp::Stop => Some("stop"),
         };
         if let Some(v) = verb {
-            let out = self.runner.run("playerctl", &[v], SHORT).await?;
+            // playerctld (D-Bus activated) follows the most recently active player.
+            let out = self.runner.run("playerctl", &["-p", "playerctld", v], SHORT).await?;
             if !out.success {
                 bail!("Nothing to control: {}", out.reason());
             }
@@ -681,7 +723,7 @@ impl Hands {
             .runner
             .run(
                 "playerctl",
-                &["metadata", "--format", "{{status}}|{{artist}}|{{title}}"],
+                &["-p", "playerctld", "metadata", "--format", "{{status}}|{{artist}}|{{title}}"],
                 SHORT,
             )
             .await?;

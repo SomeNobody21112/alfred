@@ -143,6 +143,7 @@ pub const DEPENDENCIES: &[(&str, &str)] = &[
     ("wpctl", "volume"),
     ("brightnessctl", "brightness"),
     ("playerctl", "media"),
+    ("spotify", "media play <song> (spotify-adblock + Alfred's Spicetify extension)"),
     ("nmcli", "wifi"),
     ("bluetoothctl", "bluetooth"),
     ("wl-copy", "clipboard write"),
