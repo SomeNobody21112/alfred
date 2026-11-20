@@ -1,6 +1,6 @@
-//! Free, keyless web lookups: weather from Open-Meteo and short encyclopedia
-//! answers from Wikipedia. Only the place or topic the user asked about is
-//! sent. Fetching and formatting are split so formatting is tested offline.
+//! Free, keyless web lookups: weather from Open-Meteo, short encyclopedia
+//! answers from Wikipedia, and news headlines from Google News's RSS. Only the
+//! place, topic or search the user asked about is sent. Fetching and formatting are split so formatting is tested offline.
 
 use std::time::Duration;
 
@@ -226,10 +226,85 @@ pub fn format_summary(summary: &Value) -> Result<String> {
     })
 }
 
+/// Top stories, or the newest stories matching `query`, from Google News's RSS.
+/// Its terms allow personal feed readers, which this is; a product would need a
+/// licensed news API instead.
+/// shortcut: India English edition only; take the edition from config if Alfred
+/// ever runs elsewhere.
+pub async fn news(query: Option<&str>) -> Result<String> {
+    const EDITION: [(&str, &str); 3] = [("hl", "en-IN"), ("gl", "IN"), ("ceid", "IN:en")];
+    let (url, heading) = match query {
+        Some(q) => ("https://news.google.com/rss/search", format!("Latest on {q}")),
+        None => ("https://news.google.com/rss", "Top stories".to_owned()),
+    };
+    let mut params: Vec<(&str, &str)> = EDITION.to_vec();
+    if let Some(q) = query {
+        params.push(("q", q));
+    }
+    let resp = client()?
+        .get(url)
+        .query(&params)
+        .send()
+        .await
+        .context("could not reach Google News")?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("Google News answered {status}"));
+    }
+    format_news(&resp.text().await.context("reading the news feed")?, &heading, 6)
+}
+
+/// The first `n` headlines of an RSS feed as one numbered paragraph.
+pub fn format_news(xml: &str, heading: &str, n: usize) -> Result<String> {
+    let titles: Vec<String> = xml
+        .split("<item>")
+        .skip(1)
+        .filter_map(|item| {
+            let start = item.find("<title>")? + "<title>".len();
+            let end = start + item[start..].find("</title>")?;
+            let t = unescape_xml(item[start..end].trim_start_matches("<![CDATA[").trim_end_matches("]]>"));
+            (!t.trim().is_empty()).then(|| t.trim().to_owned())
+        })
+        .take(n)
+        .collect();
+    if titles.is_empty() {
+        return Err(anyhow!("No news found for that."));
+    }
+    let list: Vec<String> = titles.iter().enumerate().map(|(i, t)| format!("{}. {t}", i + 1)).collect();
+    Ok(format!("{heading}: {}", list.join(" ")))
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&") // last, so "&amp;lt;" stays "&lt;"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn news_lists_headlines_and_unescapes() {
+        let xml = "<rss><channel><title>Top stories - Google News</title>\
+            <item><title>India beat Australia by 5 wickets - ESPNcricinfo</title><link>x</link></item>\
+            <item><title>Tom &amp; Jerry&#39;s &quot;return&quot; - Variety</title></item>\
+            <item><title><![CDATA[Rain in Chennai - The Hindu]]></title></item>\
+            <item><title>   </title></item></channel></rss>";
+        let out = format_news(xml, "Top stories", 6).unwrap();
+        assert_eq!(
+            out,
+            "Top stories: 1. India beat Australia by 5 wickets - ESPNcricinfo \
+             2. Tom & Jerry's \"return\" - Variety 3. Rain in Chennai - The Hindu"
+        );
+        assert!(format_news(xml, "x", 1).unwrap().ends_with("ESPNcricinfo"));
+        // The channel's own <title> is not a headline; an empty feed is an error.
+        assert!(format_news("<rss><channel><title>Google News</title></channel></rss>", "x", 5).is_err());
+    }
 
     #[test]
     fn weather_reads_like_a_sentence() {

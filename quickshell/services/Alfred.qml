@@ -21,6 +21,7 @@ Singleton {
     property real score: 0          // latest wake-word confidence, 0..1
     property bool listening: false  // follow-up window open (no wake word needed)
     property bool asleep: false     // deep sleep: only "Alfred, wake up" brings him back
+    property bool muted: false      // deep sleep button: not listening at all, only the button wakes him
     property real lastWake: 0       // unix seconds
     property var events: []
     property var turns: []
@@ -29,6 +30,7 @@ Singleton {
 
     // What the orb shows.
     readonly property string mode: !online ? "offline"
+        : muted ? "muted"
         : asleep ? "sleeping"
         : (listening || daemonState === "AssistantRecording") ? "listening"
         : daemonState === "AssistantThinking" ? (phase === "synthesising" ? "synthesising" : "thinking")
@@ -43,6 +45,7 @@ Singleton {
         "offline": ["Offline", "The Alfred sidecar isn't running"],
         "asleep": ["Asleep", "Say \"Alfred\" to wake him"],
         "sleeping": ["Deep sleep", "Say \"Alfred, wake up\""],
+        "muted": ["Not listening", "Mic off for Alfred until you press Wake up"],
         "listening": ["Listening", "Go ahead, sir"],
         "thinking": ["Thinking", "Working on it"],
         "synthesising": ["Composing", "Finding the words"],
@@ -61,12 +64,22 @@ Singleton {
         xhr.send();
     }
 
+    // The deep-sleep button: on = Fono stopped, nothing is heard until it is pressed again.
+    function setDeepSleep(on) {
+        root.muted = on;  // show it at once; the next poll confirms
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", root.base + "/deep-sleep");
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.send(JSON.stringify({ on: on }));
+    }
+
     Timer {
         interval: 120; running: true; repeat: true
         onTriggered: root.get("/state?lite", s => {
             root.daemonState = s.state; root.phase = s.phase; root.level = s.level;
             root.score = s.score; root.listening = s.listening; root.lastWake = s.lastWake;
             root.asleep = s.asleep ?? false;
+            root.muted = s.muted ?? false;
         })
     }
     Timer {

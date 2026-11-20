@@ -82,6 +82,32 @@ Item {
                 text: Alfred.modeText[Alfred.mode][1]
                 color: Appearance.colors.colSubtext
             }
+            // Deep sleep button: for noisy places, Alfred stops listening entirely.
+            RippleButton {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: 4
+                implicitHeight: 34
+                implicitWidth: sleepRow.implicitWidth + 28
+                buttonRadius: Appearance.rounding.full
+                enabled: Alfred.online
+                toggled: Alfred.muted
+                colBackground: Appearance.colors.colLayer2
+                onClicked: Alfred.setDeepSleep(!Alfred.muted)
+                contentItem: RowLayout {
+                    id: sleepRow
+                    anchors.centerIn: parent
+                    spacing: 6
+                    MaterialSymbol {
+                        text: Alfred.muted ? "mic" : "mic_off"
+                        iconSize: Appearance.font.pixelSize.larger
+                        color: Alfred.muted ? Appearance.colors.colOnPrimary : Appearance.colors.colOnLayer2
+                    }
+                    StyledText {
+                        text: Alfred.muted ? "Wake up" : "Deep sleep"
+                        color: Alfred.muted ? Appearance.colors.colOnPrimary : Appearance.colors.colOnLayer2
+                    }
+                }
+            }
 
             // ---- vitals ----
             GridLayout {

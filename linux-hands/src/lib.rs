@@ -2,9 +2,12 @@
 //! Code, anything that speaks MCP) control a Linux desktop reliably.
 
 pub mod apps;
+pub mod browser;
 pub mod hypr;
 pub mod parse;
+pub mod phone;
 pub mod runner;
+pub mod think;
 pub mod tools;
 pub mod web;
 

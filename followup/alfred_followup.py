@@ -20,6 +20,10 @@ until sir says "Alfred, wake up". While asleep every wake is cancelled at
 once and only "wake up" in the next breath brings him back (an F8 press still
 works). The state is a file, so it survives restarts. Stdlib only.
 
+Deep sleep button (sidebar, POST /deep-sleep): for noisy places. Fono is
+stopped and the mic ring closed, so nothing is heard at all, not even "wake up"
+or F8; only the button brings him back. Also a file, so it survives restarts.
+
 Run: python3 alfred_followup.py           (needs the fono daemon running)
 Test: python3 alfred_followup.py --self-test
 """
@@ -58,9 +62,12 @@ SPEECH_CONFIRM = 8          # 160 ms of loud frames = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
 THINK_MAX_S = 45.0          # a reply still "thinking" this long is stuck: cancel it
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
+ASLEEP_HEAR_S = 8.0         # asleep: "wake up" anywhere in the last 8 s counts (Fono can fire late)
 NEG_DIR = Path.home() / "Projects/voice-agent/fono/calibration/wakeword/neg-hard"
 SECRETS = Path.home() / ".config/fono/secrets.toml"   # Fono's own Groq key
 SLEEP_FILE = Path.home() / ".local/state/alfred/asleep"   # exists = deep sleep
+MUTE_FILE = Path.home() / ".local/state/alfred/muted"     # exists = deep sleep button: Fono stopped
+FONO_UNIT = "app-fono@autostart.service"
 WAKE_LISTEN_S = 2.0         # while asleep: how long after "Alfred" to wait for "wake up"
 VERIFY_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 HERE = Path(__file__).resolve().parent
@@ -70,9 +77,11 @@ TODO_FILE = Path.home() / ".local/state/quickshell/user/todo.json"  # the sideba
 DASH_ADDR = ("127.0.0.1", 7342)
 
 # Shared with the dashboard thread (GIL-atomic dict/deque updates are enough here).
-STATUS = {"state": "", "phase": "", "level": 0.0, "score": 0.0, "listening": False, "asleep": SLEEP_FILE.exists()}
+STATUS = {"state": "", "phase": "", "level": 0.0, "score": 0.0, "listening": False, "asleep": SLEEP_FILE.exists(),
+          "muted": MUTE_FILE.exists()}
 EVENTS = collections.deque(maxlen=80)
 RING = None                       # MicRing, set in main()
+LAST_FIRE = 0.0                   # monotonic time the wake model last fired
 FOLLOW_UP = threading.Event()     # woken from deep sleep: main loop opens a listening window
 
 
@@ -82,25 +91,31 @@ def log(kind: str, text: str) -> None:
 
 
 class MicRing:
-    """Always-on pw-record into a ring buffer of the last PRE_WAKE_S seconds."""
+    """Always-on pw-record into a ring buffer of the last ASLEEP_HEAR_S seconds."""
 
     def __init__(self):
-        self.buf = collections.deque(maxlen=int(PRE_WAKE_S * RATE / FRAME))
+        self.buf = collections.deque(maxlen=int(ASLEEP_HEAR_S * RATE / FRAME))
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         while True:
+            if STATUS["muted"]:  # deep sleep button: the mic stays closed
+                self.buf.clear()
+                STATUS["level"] = 0.0
+                time.sleep(0.5)
+                continue
             rec = subprocess.Popen(
                 ["pw-record", "--raw", "--target", MIC, "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            while (raw := rec.stdout.read(FRAME * 2)) and len(raw) == FRAME * 2:
+            while not STATUS["muted"] and (raw := rec.stdout.read(FRAME * 2)) and len(raw) == FRAME * 2:
                 self.buf.append(raw)
                 STATUS["level"] = rms(array.array("h", raw))
             rec.kill()
             time.sleep(2)  # source gone (suspend, PipeWire restart): retry
 
-    def snapshot(self) -> bytes:
-        return b"".join(self.buf)
+    def snapshot(self, seconds: float = PRE_WAKE_S) -> bytes:
+        frames = list(self.buf)
+        return b"".join(frames[-max(1, int(seconds * RATE / FRAME)):])
 
 
 def save_negative(pcm: bytes) -> None:
@@ -244,6 +259,26 @@ def set_asleep(asleep: bool) -> None:
     STATUS["asleep"] = asleep
 
 
+def set_muted(on: bool) -> bool:
+    """The deep-sleep button. Returns True once Fono is in the wanted state."""
+    MUTE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    MUTE_FILE.touch() if on else MUTE_FILE.unlink(missing_ok=True)
+    STATUS["muted"] = on
+    if on:
+        subprocess.run(["fono", "cancel"], capture_output=True, timeout=5)
+        STATUS["listening"] = False
+    else:
+        set_asleep(False)  # the button wakes him fully, voice deep sleep included
+    r = subprocess.run(["systemctl", "--user", "stop" if on else "start", FONO_UNIT],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        log("error", f"deep sleep button: systemctl failed: {r.stderr.strip()[:120]}")
+        return False
+    log("mute" if on else "wake", "deep sleep button: not listening at all" if on
+        else "deep sleep button off: listening again")
+    return True
+
+
 def last_user_words(max_age_s: float = 120) -> str:
     """What sir said last, from Fono's own conversation log (read-only)."""
     try:
@@ -308,7 +343,7 @@ def on_wake() -> None:
     if STATUS["asleep"]:
         subprocess.run(["fono", "cancel"], capture_output=True)
         time.sleep(WAKE_LISTEN_S)  # "Alfred, wake up" is said in one breath; the ring keeps it
-        pcm = RING.snapshot()
+        pcm = RING.snapshot(ASLEEP_HEAR_S)
         text = transcribe(pcm) or ""
         if WAKE_ASK.search(text):
             set_asleep(False)
@@ -334,6 +369,9 @@ def watch_state() -> None:
     (the orb froze on "composing"), and cancels a reply stuck thinking."""
     thinking_since = None
     while True:
+        if STATUS["muted"]:
+            time.sleep(POLL_S)
+            continue
         state = fsm_state()
         if state != "AssistantThinking":
             STATUS["phase"], thinking_since = "", None
@@ -348,6 +386,7 @@ def watch_state() -> None:
 
 def tail_fono_log() -> None:
     """Wake scores and turn timings from the daemon's journal (wake debug logging is on)."""
+    global LAST_FIRE
     proc = subprocess.Popen(["journalctl", "--user", "-u", "app-fono@autostart", "-f", "-n", "0", "-o", "cat"],
                             stdout=subprocess.PIPE, text=True)
     for line in proc.stdout:
@@ -355,6 +394,7 @@ def tail_fono_log() -> None:
             STATUS["score"] = float(m.group(1))
             log("wake", f"heard \"Alfred\" (confidence {float(m.group(1)):.0%})")
             if "-> AssistantPressed" in line:
+                LAST_FIRE = time.monotonic()
                 threading.Thread(target=on_wake, daemon=True).start()
         elif (m := re.search(r'STT: "(.*)" stt_ms', line)) and not STATUS["asleep"] and asks_sleep(m.group(1)):
             threading.Thread(target=go_to_sleep, args=(m.group(1),), daemon=True).start()
@@ -412,14 +452,18 @@ class Dashboard(http.server.BaseHTTPRequestHandler):
         # Only this page may tick items: a JSON body forces a CORS preflight we never
         # answer, and a foreign Origin is refused, so other websites can't write here.
         origin = self.headers.get("Origin", "")
-        if (self.path != "/todo/done" or self.headers.get("Content-Type") != "application/json"
+        if (self.path not in ("/todo/done", "/deep-sleep") or self.headers.get("Content-Type") != "application/json"
                 or origin not in ("", f"http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")):
             self.send_error(403)
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
-            ok = tick_todo(int(json.loads(self.rfile.read(min(n, 1000)))["index"]))
-        except (ValueError, KeyError, TypeError):
+            body = json.loads(self.rfile.read(min(n, 1000)))
+            if self.path == "/deep-sleep":
+                ok = isinstance(body["on"], bool) and set_muted(body["on"])
+            else:
+                ok = tick_todo(int(body["index"]))
+        except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
             ok = False
         self.send_response(200 if ok else 409)
         self.end_headers()
@@ -455,8 +499,15 @@ def main() -> None:
     server = http.server.ThreadingHTTPServer(DASH_ADDR, Dashboard)  # loopback only
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log("start", f"dashboard on http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")
+    if STATUS["muted"]:
+        set_muted(True)  # Fono autostarts with the session: keep the button's promise
     prev, spoke = "", False
     while True:
+        if STATUS["muted"]:
+            prev, spoke = "", False
+            STATUS["state"] = ""
+            time.sleep(POLL_S)
+            continue
         state = fsm_state()
         STATUS["state"] = state
         if state != "AssistantThinking":
@@ -464,6 +515,14 @@ def main() -> None:
         if FOLLOW_UP.is_set() and state == "Idle":
             FOLLOW_UP.clear()
             spoke = follow_up_turn()
+            state = fsm_state()
+        elif STATUS["asleep"] and prev == "Idle" and state == "AssistantRecording":
+            time.sleep(1.0)  # let the journal thread report a wake-word fire first
+            if time.monotonic() - LAST_FIRE > 3:
+                # No wake word: sir pressed F8, which is deliberate. Wake for good.
+                set_asleep(False)
+                log("wake", "you pressed F8: awake again")
+                spoke = not guard_wake(ring.snapshot())
             state = fsm_state()
         elif STATUS["asleep"]:
             spoke = False  # the wake thread handles everything while asleep

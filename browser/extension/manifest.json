@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Alfred Browser",
+  "version": "1.0",
+  "description": "Lets Alfred (linux-hands) list, switch, close, read and type in your tabs.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1m6P0y9nNoIkJTuR54zTUrioNJPB38c13/irtQ689/EAtEvTCbDa8mImsS1H75GYg/Kytbzl6FTCEz0GXk4b7fSdLNQ9mQ7y+3mQp9BLMtI4Q8ALIriEutrztJHbzG53PmHOwbsTQ7ZCPYzjAMnUfhZ2ipgK2h39PihNJxRHi2jFAUkzy3bhuXS9v7luRzJk5k6f+O5OvDjm7O/+kDIalOrgxase5SagLYvY0kLlBBFRQHDGz1eKolUSQ1I3csQAuaHrZR+A68zrXtxlTUULjUcFR0NsAKs9sGRyUgFe0/BCIPn+bFDzDGDRCZc49Fk4e8yWyw6/vFDofHIgaFcWzQIDAQAB",
+  "permissions": ["tabs", "scripting", "nativeMessaging"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["media-main.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["media-relay.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

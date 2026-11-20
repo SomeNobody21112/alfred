@@ -83,6 +83,17 @@ fn norm(s: &str) -> String {
         .collect()
 }
 
+/// Whether a window class belongs to an app named `app` (its name and/or desktop
+/// id): any 4+ letter word of it inside the class. "Spotify (adblock)
+/// spotify-adblock" owns class "Spotify"; a browser does not.
+#[must_use]
+pub fn class_is(class: &str, app: &str) -> bool {
+    let class = class.to_lowercase();
+    app.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.len() >= 4 && class.contains(w))
+}
+
 /// The window a spoken name refers to: class first (exact, then contained),
 /// then title. Among equals, the most recently focused wins.
 #[must_use]
@@ -137,6 +148,9 @@ pub async fn dispatch(r: &Runner, expr: &str) -> Result<()> {
     }
 }
 
+/// Where "in the background" windows go; Hyprland keeps it off screen.
+pub const HIDDEN_WORKSPACE: &str = "special:background";
+
 /// The window actions a person can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAction {
@@ -145,6 +159,8 @@ pub enum WindowAction {
     Fullscreen,
     Float,
     MoveTo(u32),
+    /// Onto a hidden (special) workspace: the app keeps running, out of sight.
+    Hide,
 }
 
 /// Build the Lua for an action on a window. The address must be valid.
@@ -162,6 +178,9 @@ pub fn window_expr(action: WindowAction, address: &str) -> Result<String> {
         WindowAction::Float => format!("hl.dsp.window.float({{ {w}, action = 'toggle' }})"),
         WindowAction::MoveTo(ws) => {
             format!("hl.dsp.window.move({{ {w}, workspace = '{ws}', follow = false }})")
+        }
+        WindowAction::Hide => {
+            format!("hl.dsp.window.move({{ {w}, workspace = '{HIDDEN_WORKSPACE}', follow = false }})")
         }
     })
 }
@@ -237,7 +256,21 @@ mod tests {
             window_expr(WindowAction::MoveTo(4), a).unwrap(),
             "hl.dsp.window.move({ window = 'address:0x559f41296050', workspace = '4', follow = false })"
         );
+        assert_eq!(
+            window_expr(WindowAction::Hide, a).unwrap(),
+            "hl.dsp.window.move({ window = 'address:0x559f41296050', workspace = 'special:background', follow = false })"
+        );
         assert_eq!(workspace_expr(2), "hl.dsp.focus({ workspace = '2' })");
+    }
+
+    #[test]
+    fn class_is_matches_the_app_not_lookalikes() {
+        assert!(class_is("Spotify", "spotify"));
+        assert!(class_is("Spotify", "Spotify (adblock) spotify-adblock"));
+        assert!(class_is("org.gnome.Nautilus", "Files org.gnome.Nautilus"));
+        assert!(!class_is("brave-browser", "spotify"));
+        assert!(!class_is("kitty", "vlc")); // words under 4 letters never match
+        assert!(!class_is("", "spotify"));
     }
 
     #[test]

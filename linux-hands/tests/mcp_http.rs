@@ -169,13 +169,16 @@ async fn lists_every_tool_with_a_schema() {
         [
             "bluetooth",
             "brightness",
+            "browser",
             "clipboard",
             "find_files",
             "lookup",
             "media",
+            "news",
             "notes",
             "open",
             "open_app",
+            "phone_me",
             "power",
             "read_file",
             "read_screen",
@@ -185,6 +188,7 @@ async fn lists_every_tool_with_a_schema() {
             "start_claude",
             "switch_workspace",
             "system_status",
+            "think",
             "timer",
             "todo",
             "volume",
@@ -233,6 +237,40 @@ async fn volume_change_is_read_back() {
             "wpctl get-volume @DEFAULT_AUDIO_SINK@"
         ]
     );
+}
+
+#[tokio::test]
+async fn background_play_hides_spotify_not_a_spotify_tab() {
+    let s = start().await;
+    // A Brave tab titled "Spotify" comes first; only the Spotify-class window may move.
+    s.fake.respond(
+        "hyprctl clients -j",
+        Output::ok(r#"[{"address":"0xb1","class":"brave-browser","title":"Spotify - Web Player","workspace":{"id":2,"name":"2"},"focusHistoryID":0},
+                      {"address":"0x5f","class":"Spotify","title":"Spotify Free","workspace":{"id":1,"name":"1"},"focusHistoryID":1}]"#),
+    );
+    s.fake.respond("hyprctl dispatch", Output::ok("ok"));
+    let mut c = Session::open(&s.url).await;
+    let (text, err) = c
+        .tool("media", json!({"action":"play","song":"Believer","background":true}))
+        .await;
+    assert!(!err && text == "Starting Believer on Spotify.", "{text}");
+    let want = "hyprctl dispatch hl.dsp.window.move({ window = 'address:0x5f', workspace = 'special:background', follow = false })";
+    for _ in 0..50 {
+        if s.fake.calls().iter().any(|c| c == want) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let calls = s.fake.calls();
+    assert!(calls.iter().any(|c| c == want), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.contains("0xb1")), "the browser tab was touched: {calls:?}");
+    // Without background, nothing is hidden (once the first request's watcher, ~3 s, is done).
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    let before = s.fake.calls().len();
+    let (_, err) = c.tool("media", json!({"action":"play","song":"Believer"})).await;
+    assert!(!err);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(!s.fake.calls()[before..].iter().any(|c| c.contains("special:background")));
 }
 
 #[tokio::test]

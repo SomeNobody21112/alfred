@@ -23,6 +23,7 @@ Canvas {
         "offline":      { spin: 0.10, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.80, alpha: 0.25, breathe: 0.5 },
         "asleep":       { spin: 0.22, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.86, alpha: 0.55, breathe: 1 },
         "sleeping":     { spin: 0.06, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.78, alpha: 0.30, breathe: 0.6 },
+        "muted":        { spin: 0.00, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.74, alpha: 0.18, breathe: 0 },
         "listening":    { spin: 0.55, swirl: 0, ring: 0, wave: 0, ripple: 1, scale: 0.94, alpha: 1.00, breathe: 0.3 },
         "thinking":     { spin: 1.40, swirl: 1, ring: 0, wave: 0, ripple: 0, scale: 0.80, alpha: 0.95, breathe: 0 },
         "synthesising": { spin: 1.10, swirl: 0.3, ring: 1, wave: 0, ripple: 0, scale: 0.92, alpha: 1.00, breathe: 0 },

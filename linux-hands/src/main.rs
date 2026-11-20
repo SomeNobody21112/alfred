@@ -42,6 +42,18 @@ async fn main() -> Result<()> {
             print!("{}", doctor());
             Ok(())
         }
+        ["ring", "--phone", how, label @ ..] => {
+            let label = label.join(" ");
+            let label = if label.trim().is_empty() { "Timer" } else { label.trim() };
+            let op = linux_hands::phone::PhoneOp::parse(how)
+                .ok_or_else(|| anyhow::anyhow!("--phone takes whatsapp or call, not {how}"))?;
+            // Phone first: the local ring waits on speech, and sir may be away from the laptop.
+            if let Err(e) = linux_hands::phone::send(op, &format!("Reminder: {label}.")).await {
+                eprintln!("phone: {e:#}");
+            }
+            ring(label).await;
+            Ok(())
+        }
         ["ring", label @ ..] => {
             let label = label.join(" ");
             ring(if label.trim().is_empty() {
