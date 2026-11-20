@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Alfred
+Comment=See when Alfred wakes, listens and replies
+Exec=brave --app=http://127.0.0.1:7342
+Icon=audio-input-microphone
+Categories=Utility;
