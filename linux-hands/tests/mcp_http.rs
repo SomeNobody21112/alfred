@@ -329,17 +329,23 @@ async fn timers_are_scheduled_with_systemd_and_listed() {
         text.starts_with("tea timer set for 10 minutes; it goes off at "),
         "{text}"
     );
-    let call = s.fake.calls().last().unwrap().clone();
+    let calls = s.fake.calls();
+    let (call, arm) = (&calls[calls.len() - 2], &calls[calls.len() - 1]);
     assert!(
         call.starts_with("systemd-run --user --unit=linux-hands-timer-"),
         "{call}"
     );
+    // Wall-clock, so it still rings on time after a suspend.
+    let due = chrono::Local::now() + chrono::Duration::seconds(600);
     assert!(
         call.contains(" --description=tea ")
-            && call.contains(" --on-active=600s -- ")
+            && call.contains(&format!(" --on-calendar={}", due.format("%Y-%m-%d %H:%M")))
             && call.ends_with(" ring tea"),
         "{call}"
     );
+    // And the hardware clock is set to wake a suspended laptop for it.
+    let epoch: i64 = arm.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(arm.starts_with("sh -c ") && (epoch - due.timestamp()).abs() <= 2, "{arm}");
     let (text, err) = c
         .tool("timer", json!({"action":"set","duration":"soon"}))
         .await;
@@ -354,11 +360,8 @@ async fn timers_are_scheduled_with_systemd_and_listed() {
         !err && text.starts_with("Reminder \"call Amma\" set for 09:00 "),
         "{text}"
     );
-    assert!(
-        s.fake.calls().last().unwrap().contains(" --on-calendar="),
-        "{:?}",
-        s.fake.calls().last()
-    );
+    let calls = s.fake.calls();
+    assert!(calls[calls.len() - 2].contains(" --on-calendar="), "{:?}", calls);
 
     let next_us = (chrono::Local::now().timestamp_micros() + 300_000_000).to_string();
     s.fake.respond(
@@ -577,7 +580,15 @@ async fn media_seeks_and_plays_a_named_song() {
         &calls[4..],
         [
             "playerctl --all-players pause",
-            "env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify --uri=spotify:search:alfred-play:Loser+by+Tame+Impala",
+            "env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify --uri=spotify:search:alfred-play:song:Loser+by+Tame+Impala",
         ]
     );
+    let (text, _) = c.tool("media", json!({"action":"play","song":"gym","kind":"playlist","shuffle":true})).await;
+    assert_eq!(text, "Shuffling the gym playlist on Spotify.");
+    let (text, _) = c.tool("media", json!({"action":"play","kind":"liked_songs"})).await;
+    assert_eq!(text, "Starting your Liked Songs on Spotify.");
+    let calls = s.fake.calls();
+    let n = calls.len();
+    assert!(calls[n - 3].ends_with("--uri=spotify:search:alfred-play:playlist.shuffle:gym"), "{}", calls[n - 3]);
+    assert!(calls[n - 1].ends_with("--uri=spotify:search:alfred-play:liked:"), "{}", calls[n - 1]);
 }

@@ -185,10 +185,30 @@ pub struct MediaArgs {
     /// For forward/rewind: how many seconds to jump (default 10).
     #[serde(default, deserialize_with = "lenient_u32")]
     pub seconds: Option<u32>,
-    /// For play: a song (and artist) to play on Spotify, e.g. "Loser by Tame Impala".
-    /// Leave empty to resume what was playing.
+    /// For play: what to play on Spotify, e.g. "Loser by Tame Impala", "Currents",
+    /// "Arctic Monkeys", "gym". Leave empty to resume what was playing.
     #[serde(default)]
     pub song: Option<String>,
+    /// What `song` names: song (default), album, artist, playlist (the user's own
+    /// playlists first, then Spotify's), or liked (the user's Liked Songs; no song needed).
+    #[serde(default)]
+    pub kind: Option<PlayKind>,
+    /// Shuffle it (playlist, album, artist or liked).
+    #[serde(default)]
+    pub shuffle: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayKind {
+    #[serde(alias = "track")]
+    Song,
+    Album,
+    #[serde(alias = "band", alias = "singer")]
+    Artist,
+    Playlist,
+    #[serde(alias = "liked_songs", alias = "favourites", alias = "favorites", alias = "saved")]
+    Liked,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
@@ -662,12 +682,13 @@ impl Hands {
     }
 
     #[tool(
-        description = "Control music and video in any app: play (resume, or play a named song), pause, play_pause, next, previous, stop, forward / rewind by some seconds, or status (what is playing)."
+        description = "Control music and video in any app: play (resume, or play a named song, album, artist, playlist or the user's Liked Songs on Spotify, optionally shuffled), pause, play_pause, next, previous, stop, forward / rewind by some seconds, or status (what is playing)."
     )]
     async fn media(&self, Parameters(a): Parameters<MediaArgs>) -> ToolResult {
         let song = a.song.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        if let (MediaOp::Play, Some(song)) = (a.action, song) {
-            return report(self.play_song(song).await);
+        let kind = a.kind.unwrap_or(PlayKind::Song);
+        if a.action == MediaOp::Play && (song.is_some() || kind == PlayKind::Liked) {
+            return report(self.play_song(kind, song.unwrap_or(""), a.shuffle).await);
         }
         if matches!(a.action, MediaOp::Forward | MediaOp::Rewind) {
             let secs = a.seconds.unwrap_or(10).clamp(1, 3600);
@@ -683,18 +704,27 @@ impl Hands {
         report(self.media_impl(a.action).await)
     }
 
-    /// Play a named song in the ad-free Spotify (spotify-adblock). The search URI
-    /// carries a marker that Alfred's Spicetify extension (alfred/spotify) turns into
-    /// "play the top track"; without the extension the search page is left to tap.
-    async fn play_song(&self, song: &str) -> Result<String> {
+    /// Play a song, album, artist, playlist or Liked Songs in the ad-free Spotify
+    /// (spotify-adblock). The search URI carries a marker that Alfred's Spicetify
+    /// extension (alfred/spotify) acts on; without it the search page is left to tap.
+    async fn play_song(&self, kind: PlayKind, song: &str, shuffle: bool) -> Result<String> {
         let _ = self.runner.run("playerctl", &["--all-players", "pause"], SHORT).await;
         let song = song.replace(['/', '\n'], " ");
         // What spotify-adblock.desktop runs. Not gtk-launch: it rewrites the URI to
         // spotify:///search:… which Spotify ignores. A running Spotify gets it forwarded.
         // Spotify cuts a search URI at its first space; the extension turns "+" back.
-        let uri = format!("--uri=spotify:search:alfred-play:{}", song.replace(' ', "+"));
+        let (tag, what) = match kind {
+            PlayKind::Song => ("song", song.to_owned()),
+            PlayKind::Album => ("album", format!("the album {song}")),
+            PlayKind::Artist => ("artist", song.to_owned()),
+            PlayKind::Playlist => ("playlist", format!("the {song} playlist")),
+            PlayKind::Liked => ("liked", "your Liked Songs".to_owned()),
+        };
+        let tag = if shuffle { format!("{tag}.shuffle") } else { tag.to_owned() };
+        let uri = format!("--uri=spotify:search:alfred-play:{tag}:{}", song.replace(' ', "+"));
         self.runner.spawn_detached("env", &["LD_PRELOAD=/usr/lib/spotify-adblock.so", "spotify", &uri])?;
-        Ok(format!("Starting {song} on Spotify."))
+        let how = if shuffle { "Shuffling" } else { "Starting" };
+        Ok(format!("{how} {what} on Spotify."))
     }
 
     async fn media_impl(&self, op: MediaOp) -> Result<String> {
@@ -1296,6 +1326,23 @@ impl Hands {
         report(self.timer_impl(a).await)
     }
 
+    /// Set the hardware clock to wake a suspended laptop at `epoch`, unless an earlier
+    /// alarm already holds it. Needs write access to the RTC (alfred/linux-hands/
+    /// setup-rtc-wake.sh); without it, alarms still ring once the laptop is awake.
+    /// shortcut: a cancelled alarm's wake is left armed (a harmless early wake);
+    /// re-arm from the remaining timers if that ever bothers anyone.
+    async fn arm_wake(&self, epoch: i64) {
+        const ARM: &str = r#"f=/sys/class/rtc/rtc0/wakealarm; cur=$(cat "$f" 2>/dev/null)
+[ -n "$cur" ] && [ "$cur" -gt "$(date +%s)" ] && [ "$cur" -le "$1" ] && exit 0
+echo 0 > "$f" && echo "$1" > "$f""#;
+        let epoch = epoch.to_string();
+        if let Ok(out) = self.runner.run("sh", &["-c", ARM, "sh", &epoch], SHORT).await {
+            if !out.success {
+                tracing::debug!("timer: can't arm the RTC wake alarm: {}", out.reason());
+            }
+        }
+    }
+
     async fn timer_impl(&self, a: TimerArgs) -> Result<String> {
         match a.action {
             TimerOp::Set => {
@@ -1309,7 +1356,7 @@ impl Hands {
                     .take(120)
                     .collect::<String>();
                 let now = Local::now().naive_local();
-                let (spec, reply) = match (
+                let (rings, reply) = match (
                     a.duration.as_deref().filter(|s| !s.trim().is_empty()),
                     a.at.as_deref().filter(|s| !s.trim().is_empty()),
                 ) {
@@ -1322,7 +1369,7 @@ impl Hands {
                             format!("{label} timer")
                         };
                         (
-                            format!("--on-active={secs}s"),
+                            rings,
                             format!(
                                 "{name} set for {}; it goes off at {}.",
                                 parse::human_duration(secs),
@@ -1338,7 +1385,7 @@ impl Hands {
                             when.format("%A %-d %B").to_string()
                         };
                         (
-                            format!("--on-calendar={}", when.format("%Y-%m-%d %H:%M:%S")),
+                            when,
                             format!(
                                 "Reminder \"{label}\" set for {} {day}.",
                                 when.format("%H:%M")
@@ -1347,6 +1394,9 @@ impl Hands {
                     }
                     (None, None) => bail!("Say how long (duration) or what time (at)."),
                 };
+                // Wall-clock even for countdowns: a monotonic (--on-active) timer stops
+                // counting while the laptop is suspended, so it would ring late.
+                let spec = format!("--on-calendar={}", rings.format("%Y-%m-%d %H:%M:%S"));
                 let unit = format!(
                     "{TIMER_PREFIX}{}-{}",
                     Local::now().format("%H%M%S"),
@@ -1373,6 +1423,9 @@ impl Hands {
                 let out = self.runner.run("systemd-run", &args, SHORT).await?;
                 if !out.success {
                     bail!("Could not set it: {}", out.reason());
+                }
+                if let Some(at) = rings.and_local_timezone(Local).earliest() {
+                    self.arm_wake(at.timestamp()).await;
                 }
                 Ok(reply)
             }
