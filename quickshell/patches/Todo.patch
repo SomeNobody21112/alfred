@@ -1,0 +1,12 @@
+--- a/services/Todo.qml
++++ b/services/Todo.qml
+@@ -68,6 +68,9 @@
+     FileView {
+         id: todoFileView
+         path: Qt.resolvedUrl(root.filePath)
++        // Alfred (Linux Hands `todo` tool) edits this file too: reload when it changes.
++        watchChanges: true
++        onFileChanged: todoFileView.reload()
+         onLoaded: {
+             const fileContents = todoFileView.text()
+             root.list = JSON.parse(fileContents)

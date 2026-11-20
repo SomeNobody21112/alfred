@@ -1,0 +1,18 @@
+--- a/panelFamilies/IllogicalImpulseFamily.qml
++++ b/panelFamilies/IllogicalImpulseFamily.qml
+@@ -2,6 +2,7 @@
+ import Quickshell
+ 
+ import qs.modules.common
++import qs.modules.ii.alfred
+ import qs.modules.ii.background
+ import qs.modules.ii.bar
+ import qs.modules.ii.cheatsheet
+@@ -25,6 +26,7 @@
+ 
+ Scope {
+     PanelLoader { extraCondition: !Config.options.bar.vertical; component: Bar {} }
++    PanelLoader { component: AlfredOrb {} }
+     PanelLoader { component: Background {} }
+     PanelLoader { component: Cheatsheet {} }
+     PanelLoader { extraCondition: Config.options.dock.enable; component: Dock {} }

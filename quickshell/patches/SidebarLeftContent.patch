@@ -1,0 +1,40 @@
+--- a/modules/ii/sidebarLeft/SidebarLeftContent.qml
++++ b/modules/ii/sidebarLeft/SidebarLeftContent.qml
+@@ -17,12 +17,18 @@
+     property bool animeEnabled: Config.options.policies.weeb !== 0
+     property bool animeCloset: Config.options.policies.weeb === 2
+     property var tabButtonList: [
++        {"icon": "graphic_eq", "name": Translation.tr("Alfred")},
+         ...(root.aiChatEnabled ? [{"icon": "neurology", "name": Translation.tr("Intelligence")}] : []),
+         ...(root.translatorEnabled ? [{"icon": "translate", "name": Translation.tr("Translator")}] : []),
+         ...((root.animeEnabled && !root.animeCloset) ? [{"icon": "bookmark_heart", "name": Translation.tr("Anime")}] : [])
+     ]
+     property int tabCount: swipeView.count
+ 
++    Connections {  // clicking Alfred's orb opens the sidebar on his tab (always the first)
++        target: Alfred
++        function onOpenPanel() { tabBar.currentIndex = 0; }
++    }
++
+     function focusActiveItem() {
+         swipeView.currentItem.forceActiveFocus()
+     }
+@@ -84,6 +90,7 @@
+                 }
+ 
+                 contentChildren: [
++                    alfredPanel.createObject(),
+                     ...(root.aiChatEnabled ? [aiChat.createObject()] : []),
+                     ...(root.translatorEnabled ? [translator.createObject()] : []),
+                     ...((root.tabButtonList.length === 0 || (!root.aiChatEnabled && !root.translatorEnabled && root.animeCloset)) ? [placeholder.createObject()] : []),
+@@ -93,6 +100,10 @@
+         }
+ 
+         Component {
++            id: alfredPanel
++            AlfredPanel {}
++        }
++        Component {
+             id: aiChat
+             AiChat {}
+         }
