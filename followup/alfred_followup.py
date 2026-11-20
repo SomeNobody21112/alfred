@@ -9,9 +9,11 @@ with `fono assistant release` once the user stops talking, or `fono cancel` if
 they say nothing. Follow-ups never chain on noise: a new window opens only
 after a turn where the user really spoke.
 
-It also keeps the last few seconds of mic audio; when a wake turns out false
-(nobody spoke, the guard cancels it) that clip is saved to NEG_DIR as a hard
-negative for the next wake-word retrain. Stdlib only.
+It also keeps the last few seconds of mic audio. Every wake-word wake is
+double-checked: that audio goes to Whisper, and if "Alfred" isn't in it (a
+video or someone in the room fooled the wake model) the wake is cancelled at
+once. Clips of false wakes are saved to NEG_DIR as hard negatives for the next
+wake-word retrain. Stdlib only.
 
 Run: python3 alfred_followup.py           (needs the fono daemon running)
 Test: python3 alfred_followup.py --self-test
@@ -19,6 +21,7 @@ Test: python3 alfred_followup.py --self-test
 import array
 import collections
 import http.server
+import io
 import json
 import math
 import random
@@ -28,6 +31,9 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
+import urllib.request
+import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +53,8 @@ SPEECH_CONFIRM = 8          # 160 ms of loud frames = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
 NEG_DIR = Path.home() / "Projects/voice-agent/fono/calibration/wakeword/neg-hard"
+SECRETS = Path.home() / ".config/fono/secrets.toml"   # Fono's own Groq key
+VERIFY_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 HERE = Path(__file__).resolve().parent
 SIGNOFFS = sorted((HERE / "signoff").glob("*.wav"))   # pre-rendered, so no TTS quota
 FONO_DB = Path.home() / ".local/share/fono/conversations.sqlite"
@@ -221,12 +229,66 @@ def last_user_words(max_age_s: float = 120) -> str:
     return row[0] if row and time.time() - row[1] <= max_age_s else ""
 
 
+def wav_bytes(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def edit_distance(a: str, b: str) -> int:
+    d = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        prev, d[0] = d[0], i
+        for j, y in enumerate(b, 1):
+            prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (x != y))
+    return d[-1]
+
+
+def heard_alfred(text: str) -> bool:
+    """Whisper spells the name a few ways ("Alfred", "Al Fred", "Alfread")."""
+    w = re.findall(r"[a-z]+", text.lower())
+    return any(len(c) >= 4 and edit_distance(c, "alfred") <= 2 for c in w + [a + b for a, b in zip(w, w[1:])])
+
+
+def verify_wake(pcm: bytes):
+    """(said_alfred, transcript). said_alfred is None when the check couldn't run,
+    and then the wake stands: better a false wake than ignoring sir."""
+    try:
+        sec = tomllib.loads(SECRETS.read_text())
+        key = sec.get("GROQ_API_KEY") or sec.get("keys", {}).get("GROQ_API_KEY")
+        b = uuid.uuid4().hex
+        fields = [("model", "whisper-large-v3-turbo"), ("language", "en"), ("temperature", "0")]
+        body = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields)
+        body += (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="wake.wav"\r\n'
+                 f'Content-Type: audio/wav\r\n\r\n').encode() + wav_bytes(pcm) + f"\r\n--{b}--\r\n".encode()
+        req = urllib.request.Request(VERIFY_URL, body, {"Authorization": f"Bearer {key}", "User-Agent": "alfred-followup",
+                                                        "Content-Type": f"multipart/form-data; boundary={b}"})
+        text = json.load(urllib.request.urlopen(req, timeout=4))["text"].strip()
+    except Exception as e:  # no key, offline, rate limit: let the wake stand
+        print(f"wake check skipped: {e}", flush=True)
+        return None, ""
+    return heard_alfred(text), text
+
+
 def guard_wake(pre_wake: bytes) -> bool:
     """Fono's silence auto-stop only arms after speech, so a false wake with
     nobody talking records forever. Cancel if a wake recording runs too long,
     and keep the audio that fooled the wake model. True = it was cancelled.
     (A VAD here calibrated its noise floor on the user's own voice right after
     "Alfred" and cancelled real commands.)"""
+    # Only wake-word wakes are checked; an F8 press is never second-guessed.
+    last_wake = next((e["t"] for e in reversed(EVENTS) if e["kind"] == "wake"), 0)
+    if time.time() - last_wake < 4 and len(pre_wake) >= RATE:
+        said, text = verify_wake(pre_wake)
+        if said is False and fsm_state() != "Idle":
+            subprocess.run(["fono", "cancel"], capture_output=True)
+            log("false-wake", f"no \"Alfred\" in what I heard (\"{text[:60]}\"), back to sleep")
+            save_negative(pre_wake)
+            return True
     deadline = time.monotonic() + WAKE_MAX_S
     while fsm_state() == "AssistantRecording":
         if time.monotonic() > deadline:
@@ -393,6 +455,12 @@ def self_test() -> None:
     for s in ["thank you, now open firefox", "no, open the other folder", "Yo Alfred.", "",
               "what's the weather", "okay start Claude on the alfred project and fix the wake loop"]:
         assert not dismissed(s), s
+    # second-stage wake check: names Whisper writes for "Alfred" pass, video chatter doesn't
+    for s in [" Alfred", " Yo Alfred.", " Hey man Alfred", "Al Fred, open Brave", "Alfread?"]:
+        assert heard_alfred(s), s
+    for s in [" Thank you.", " Okay.", " and probably", "It's the best city in the world.", "", "I am a good salesman"]:
+        assert not heard_alfred(s), s
+    assert wav_bytes(b"\0\0" * 16)[:4] == b"RIFF"
     print("self-test ok")
 
 
