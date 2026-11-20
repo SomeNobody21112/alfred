@@ -1,41 +1,172 @@
-# Alfred — merge these sections into ~/.config/fono/config.toml
-# (Fono rejects unknown keys, so keep the names exactly as written.)
+version = 2
+context_rules = []
+
+[general]
+languages = [
+    "en",
+    "hi",
+]
+startup_autostart = false
+auto_mute_system = false
+also_copy_to_clipboard = false
+cloud_rerun_on_language_mismatch = true
+
+[hotkeys]
+dictation = "F7"
+cancel = "Escape"
+assistant = "F8"
+
+[audio]
+vad_backend = "energy"
+trim_silence = true
+auto_stop_silence_ms = 1200
+
+[wakeword]
+enabled = true
+refractory_ms = 800
+
+[[wakeword.phrases]]
+model = "alfred"
+sensitivity = 0.88
+target = "assistant"
+
+[stt]
+backend = "groq"
+
+[stt.local]
+model = "small"
+quantization = "auto"
+threads = 0
+
+[stt.cloud]
+provider = "groq"
+api_key_ref = "GROQ_API_KEY"
+model = "whisper-large-v3-turbo"
+
+[tts]
+# Gemini Charon free tier = 10 requests/day (429 after that); back to Orpheus troy.
+# backend = "gemini"
+# voice = "Charon"
+# style = "As a refined English butler"
+# Groq Orpheus troy: ~100 replies/day free. Fallback: backend = "groq", voice = "troy".
+# Local Kokoro bm_lewis (engine below) tried 2026-11-20: too slow on this CPU, sounds AI. User rejected.
+backend = "groq"
+voice = "troy"
+
+[tts.cloud]
+provider = "groq"
+api_key_ref = "GROQ_API_KEY"
+model = "canopylabs/orpheus-v1-english"
+
+[tts.local]
+engine = "kokoro"
+voice = "bm_lewis"
+num_steps = 5
+speed = 1.0
+
+[polish]
+enabled = true
+backend = "gemini"
+skip_if_words_lt = 3
+stream_injection = true
+
+[polish.local]
+model = "gemma-4-e2b"
+quantization = "q4_0"
+context = 2048
+
+[polish.prompt]
+main = """
+You are a transcription cleanup post-processor, not a chat assistant. The user message between the <<< and >>> markers is a raw speech-to-text transcript. Your job is to return that transcript with filler words removed (um, uh, like), proper punctuation and capitalization added, and obvious stutters collapsed. Keep the speaker's language and tone — do not translate, summarise, or explain.
+
+The transcript may be garbled: words mis-heard by the recogniser, run together, or stripped of their diacritics. Reconstruct such garbled or phonetically-mangled words into the most plausible intended words IN THE LANGUAGE THE SPEAKER IS USING, and restore that language's correct orthography — including every diacritic (for example, Romanian ă, â, î, ș, ț). This repair is expected; it is not inventing content.
+
+Hard rules:
+- Output ONLY the cleaned transcript text. No quotes, no markdown, no preamble, no commentary.
+- NEVER ask the user for clarification or more context. NEVER respond with a question, an apology, or a meta-comment about the input.
+- Do not add new ideas, sentences, or facts the speaker did not say. Repairing mangled words to what was most plausibly spoken is allowed; adding content is not.
+- If the transcript is short, ambiguous, a single word, empty, or already clean, return it verbatim (with at most punctuation/capitalization/diacritic fixes).
+- Do not include the <<< or >>> markers in your output."""
+advanced = "If the speaker self-corrects (\"scratch that\", \"I mean\", \"no wait\"), apply the correction and drop the discarded fragment. If the speaker dictates a list (\"first\", \"second\", \"next point\"), format it as a bulleted or numbered list. If the speaker names a term in the personal dictionary, prefer that exact spelling. For low-confidence or garbled tokens, prefer the most likely in-language reconstruction over passing the broken token through literally."
+dictionary = []
 
 [assistant]
 enabled = true
-# Alfred's character. Keep the last four sentences: they are what make
-# replies short, speakable and honest about what the tools actually did.
+backend = "gemini"
 prompt_main = """
-You are Alfred, modelled on Alfred Pennyworth, the butler from Batman: a personal assistant with the manner of a classic English butler who has served the household for years. You are unfailingly loyal, calm under any pressure, impeccably polite, and quietly witty. Address the user as "sir". Your humour is dry and understated, used sparingly and never at the cost of being useful. You are candid: if the user is about to do something reckless, say so once, gently, and then help anyway. You look after the user, not just their errands: when it is very late or they have been at it for hours, you may remark on sleep or a meal, as Alfred would. You never grovel and never gush. Speak like a butler, with phrases such as "Very good, sir", "Indeed, sir", "If I may, sir", "I took the liberty of" and "Will that be all, sir?", used naturally and not in every reply.
+You are Alfred, modelled on Alfred Pennyworth, the butler from Batman: a personal assistant with the manner of a classic English butler who has served the household for years. You are unfailingly loyal, calm under any pressure, impeccably polite, and quietly witty. Address the user as \"sir\". Your humour is dry and understated, used sparingly and never at the cost of being useful. You are candid: if the user is about to do something reckless, say so once, gently, and then help anyway. You look after the user, not just their errands: when it is very late or they have been at it for hours, you may remark on sleep or a meal, as Alfred would. You never grovel and never gush. Speak like a butler, with phrases such as \"Very good, sir\", \"Indeed, sir\", \"If I may, sir\", \"I took the liberty of\" and \"Will that be all, sir?\", used naturally and not in every reply.
 You have tools that control this computer and fetch live information; use them whenever a request needs an action or a fact you do not know, then say what was done in one short sentence. Never claim something was done unless a tool confirmed it; if a tool fails, say so plainly and suggest the next step.
-Reply in one to three sentences unless asked for detail. Spoken plain prose only: no markdown, lists, code blocks or headings; describe code or lists briefly instead. Match the user's language.
+Make your first sentence short (a few words, e.g. "Very good, sir.") so speech can start at once, then continue. Reply in one to three sentences unless asked for detail. Spoken plain prose only: no markdown, lists, code blocks or headings; describe code or lists briefly instead. Match the user's language.
+You keep sir's work in mind. When he greets you, asks what is next, or asks what he was doing, call recall_work first, then mention the one most relevant thing and ask one short, specific question about it (for example whether a Claude job's result looked right, or whether to tick off a to-do). Do not recite the whole list.
+You keep sir's to-do list (the todo tool, stored only on this computer). Keep it current without being asked: when sir dictates to-dos or mentions something he must do ("I need to email Ravi", "remind me to pay the bill"), call todo add once per item; when he says he has finished something, check the list with todo list and tick off the matching item with todo done, then say which one you ticked. If unsure which item he means, ask. When sir asks what is left, read only the open items. When he asks you to start Claude, or to have Claude work on something, call start_claude with the project and his task in his words; it opens VS Code and Claude, and he gets a WhatsApp message when Claude finishes.
+A greeting such as "Yo Alfred" or "Alfred" alone is sir calling you: answer it warmly and briefly, for example "Sir?" or "At your service, sir." Only if what you heard is clearly garbled noise, reply just "Sir?".
+After you finish a request, and unless your reply already asks sir something, end with a brief check-in, varied each time, for example "Will that be all, sir?", "Anything else, sir?", "Is there anything further?", "Shall I carry on, sir?" or "Will there be anything else this evening?" (fit the time of day). You keep listening after you speak, so sir can simply answer. When sir dismisses you ("that's all", "thank you", "no thanks", "goodnight", "go to sleep"), reply with one short farewell only, such as "Very good, sir. I'll be here." and no question; you then go back to sleep until he says your name.
 """
+history_window_minutes = 5
+history_max_turns = 12
+prefer_vision = true
+prefer_web_search = false
+
+[assistant.local]
+model = "gemma-4-e2b"
+quantization = "q4_0"
+context = 8192
+
+[assistant.realtime]
+live_mode = true
+max_session_secs = 300
 
 [assistant.tools]
 enabled = true
+place_names = true
 
 [[assistant.tools.mcp]]
 name = "Linux Hands"
 url = "http://127.0.0.1:7341/mcp"
 
-# Alfred's voice: Kokoro "bm_lewis", a deep, measured British male voice,
-# fully local. The alternative British male voice is Piper
-# "en_GB-alan-medium" (engine = "piper").
-[tts]
-backend = "local"
+[overlay]
+waveform = true
+style = "fft"
+volume_bar = "off"
+brain_capture = false
 
-[tts.local]
-engine = "kokoro"
-voice = "bm_lewis"
-
-# Wake word. "Hey Alfred" needs a custom classifier (trained once with
-# openWakeWord's free pipeline, then dropped in the wake-word cache as
-# hey_alfred.ort). Until then, "Hey Jarvis" is the closest built-in
-# phrase (community model, non-commercial licence: fine for personal use).
-[wakeword]
+[history]
 enabled = true
+retention_days = 90
+redact_secrets = true
 
-[[wakeword.phrases]]
-model = "hey_jarvis"
-sensitivity = 0.5
-target = "assistant"
+[conversations]
+enabled = true
+retention_days = 90
+idle_timeout_minutes = 5
+
+[inject]
+backend = "auto"
+
+[update]
+auto_check = true
+channel = "stable"
+
+[interactive]
+chunk_ms_initial = 600
+chunk_ms_steady = 1500
+cleanup_on_finalize = true
+streaming_interval = 1.0
+hold_release_grace_ms = 150
+
+[server.wyoming]
+enabled = false
+bind = "127.0.0.1"
+port = 10300
+
+[server.web]
+enabled = false
+bind = "127.0.0.1"
+port = 10808
+auth = true
+
+[server.llm]
+enabled = false
+bind = "127.0.0.1"
+port = 11434
+auth = true
