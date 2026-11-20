@@ -122,6 +122,30 @@ pub fn find<'a>(query: &str, clients: &'a [Client]) -> Option<&'a Client> {
         .map(|(_, c)| c)
 }
 
+/// What people say for an app vs. its window class: "my browser" is Brave, and
+/// speech-to-text hears "Brave" as "break".
+#[must_use]
+pub fn spoken_alias(name: &str) -> &str {
+    match norm(name).as_str() {
+        "browser" | "mybrowser" | "webbrowser" | "thebrowser" | "break" | "brave" | "bravebrowser" => "brave",
+        "terminal" | "theterminal" => "kitty",
+        "music" | "mymusic" => "spotify",
+        "vscode" | "code" | "visualstudiocode" => "code",
+        _ => name,
+    }
+}
+
+/// The focused workspace's id.
+pub async fn active_workspace(r: &Runner) -> Result<i64> {
+    let out = r.run("hyprctl", &["activeworkspace", "-j"], TIMEOUT).await?;
+    if !out.success {
+        bail!("hyprctl failed: {}", out.reason());
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&out.stdout).map_err(|e| anyhow!("unexpected hyprctl output: {e}"))?;
+    v["id"].as_i64().ok_or_else(|| anyhow!("hyprctl gave no workspace id"))
+}
+
 pub async fn clients(r: &Runner) -> Result<Vec<Client>> {
     let out = r.run("hyprctl", &["clients", "-j"], TIMEOUT).await?;
     if !out.success {
@@ -261,6 +285,15 @@ mod tests {
             "hl.dsp.window.move({ window = 'address:0x559f41296050', workspace = 'special:background', follow = false })"
         );
         assert_eq!(workspace_expr(2), "hl.dsp.focus({ workspace = '2' })");
+    }
+
+    #[test]
+    fn spoken_aliases_map_to_window_classes() {
+        assert_eq!(spoken_alias("my browser"), "brave");
+        assert_eq!(spoken_alias("Break"), "brave");
+        assert_eq!(spoken_alias("Spotify"), "Spotify");
+        let c = parse_clients(CLIENTS).unwrap();
+        assert!(find(spoken_alias("the browser"), &c).is_some_and(|w| w.class.contains("brave")));
     }
 
     #[test]

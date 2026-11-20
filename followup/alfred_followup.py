@@ -60,7 +60,7 @@ START_RATIO, END_RATIO = 4.0, 2.5
 MIN_SPEECH_RMS = 300        # absolute floor so a near-silent room can't trigger
 SPEECH_CONFIRM = 8          # 160 ms of loud frames = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
-THINK_MAX_S = 45.0          # a reply still "thinking" this long is stuck: cancel it
+THINK_MAX_S = 90.0          # a reply still "thinking" this long is stuck (multi-step tasks run ~30 s)
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
 ASLEEP_HEAR_S = 8.0         # asleep: "wake up" anywhere in the last 8 s counts (Fono can fire late)
 NEG_DIR = Path.home() / "Projects/voice-agent/fono/calibration/wakeword/neg-hard"
@@ -453,7 +453,7 @@ class Dashboard(http.server.BaseHTTPRequestHandler):
         # answer, and a foreign Origin is refused, so other websites can't write here.
         origin = self.headers.get("Origin", "")
         # get_content_type() drops parameters: Quickshell sends "application/json;charset=UTF-8".
-        if (self.path not in ("/todo/done", "/deep-sleep") or self.headers.get_content_type() != "application/json"
+        if (self.path not in ("/todo/done", "/deep-sleep", "/follow-up") or self.headers.get_content_type() != "application/json"
                 or origin not in ("", f"http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")):
             self.send_error(403)
             return
@@ -462,6 +462,12 @@ class Dashboard(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(min(n, 1000)))
             if self.path == "/deep-sleep":
                 ok = isinstance(body["on"], bool) and set_muted(body["on"])
+            elif self.path == "/follow-up":
+                # Alfred spoke first (alfred_brain's check-in): listen for sir's answer.
+                ok = not (STATUS["muted"] or STATUS["asleep"])
+                if ok:
+                    log("listen", str(body.get("why", "Alfred asked you something"))[:80])
+                    FOLLOW_UP.set()
             else:
                 ok = tick_todo(int(body["index"]))
         except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired):

@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Routing eval through Alfred's brain router (alfred/brain), without side effects.
+
+Same cases as routing_eval.py, but each one takes the path a real request
+takes: the brain's fast path if it matches (judged, never executed), else the
+brain's model chain with its context note added to Fono's prompt. Run a
+subset when you can: every case spends free-tier requests.
+
+  python3 brain_routing_eval.py [case-id-prefix ...]
+"""
+import json
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "brain"))
+import alfred_brain as brain  # noqa: E402
+from routing_eval import CASES, CFG, hands_tools, judge  # noqa: E402
+
+
+def route(prompt, tools, said, classes):
+    if fast := brain.fast_route(said, classes):
+        return "fast", fast[0], fast[1]
+    msg, used = brain.chat(brain.with_context([{"role": "system", "content": prompt}, {"role": "user", "content": said}]), tools)
+    if msg is None:
+        return "error", None, {"error": used}
+    call = (msg.get("tool_calls") or [None])[0]
+    if not call:
+        return used, None, {"text": msg.get("content", "")[:60]}
+    return used, call["function"]["name"], json.loads(call["function"].get("arguments") or "{}")
+
+
+def main(only):
+    prompt = tomllib.loads(CFG.read_text())["assistant"]["prompt_main"]
+    tools = hands_tools()
+    classes = brain.open_window_classes()
+    cases = [c for c in CASES if not only or any(c[0].startswith(o) for o in only)]
+    failed = []
+    for case in cases:
+        how, tool, args = route(prompt, tools, case[1], classes)
+        bad = judge(case, tool, args)
+        if bad:
+            failed.append(case[0])
+        print(f"{'FAIL ' if bad else 'pass '} {case[0]:16} {how[:14]:14} {case[1][:40]:40} {bad} {json.dumps(args)[:70] if bad else ''}",
+              flush=True)
+        time.sleep(0 if how == "fast" else 2)
+    print(f"\n{len(cases) - len(failed)}/{len(cases)} pass")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

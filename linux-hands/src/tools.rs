@@ -101,6 +101,9 @@ pub enum WindowOp {
     Float,
     #[serde(alias = "move")]
     MoveToWorkspace,
+    /// Close every window on a workspace (the current one unless workspace is set).
+    #[serde(alias = "clear_workspace", alias = "close_all")]
+    CloseWorkspace,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -109,7 +112,7 @@ pub struct WindowArgs {
     /// App or window title, e.g. "brave", "vscode", "youtube". Not needed for list.
     #[serde(default)]
     pub app: Option<String>,
-    /// Target workspace number, only for move_to_workspace.
+    /// Workspace number for move_to_workspace or close_workspace (close_workspace defaults to the current one).
     #[serde(default, deserialize_with = "lenient_u32")]
     pub workspace: Option<u32>,
 }
@@ -618,7 +621,7 @@ impl Hands {
     }
 
     #[tool(
-        description = "List, focus, close, fullscreen, float or move app windows. Use app to say which window (e.g. brave, vscode)."
+        description = "List, focus, close, fullscreen, float or move app windows. Use app to say which window (e.g. brave, vscode). close quits every window of that app (\"close Brave\", \"close my browser\"); close_workspace closes everything on a workspace (\"close this workspace\", \"clear workspace 1\")."
     )]
     async fn window(&self, Parameters(a): Parameters<WindowArgs>) -> ToolResult {
         report(self.window_impl(a).await)
@@ -633,16 +636,43 @@ impl Hands {
             let list: Vec<String> = clients.iter().map(hypr::Client::describe).collect();
             return Ok(format!("{} windows: {}.", list.len(), list.join("; ")));
         }
+        if a.action == WindowOp::CloseWorkspace {
+            let ws = match a.workspace {
+                Some(n) => i64::from(n),
+                None => hypr::active_workspace(&self.runner).await?,
+            };
+            let on_ws: Vec<&hypr::Client> =
+                clients.iter().filter(|c| c.workspace.id == ws).collect();
+            if on_ws.is_empty() {
+                return Ok(format!("Workspace {ws} is already empty."));
+            }
+            for c in &on_ws {
+                hypr::dispatch(&self.runner, &hypr::window_expr(hypr::WindowAction::Close, &c.address)?)
+                    .await?;
+            }
+            return Ok(format!("Closed {} on workspace {ws}.", windows_phrase(&on_ws)));
+        }
         let name = a
             .app
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow!("Say which window, e.g. app=\"brave\"."))?;
+        let name = hypr::spoken_alias(name);
         let c = hypr::find(name, &clients)
             .ok_or_else(|| anyhow!("No open window matches '{name}'."))?;
+        if a.action == WindowOp::Close {
+            // "Close Brave" means the app, not just its most recent window.
+            let all: Vec<&hypr::Client> =
+                clients.iter().filter(|o| o.class == c.class && !c.class.is_empty()).collect();
+            let all = if all.is_empty() { vec![c] } else { all };
+            for w in &all {
+                hypr::dispatch(&self.runner, &hypr::window_expr(hypr::WindowAction::Close, &w.address)?)
+                    .await?;
+            }
+            return Ok(format!("Closed {}.", windows_phrase(&all)));
+        }
         let (action, verb) = match a.action {
             WindowOp::Focus => (hypr::WindowAction::Focus, "Switched to"),
-            WindowOp::Close => (hypr::WindowAction::Close, "Closed"),
             WindowOp::Fullscreen => (hypr::WindowAction::Fullscreen, "Toggled fullscreen for"),
             WindowOp::Float => (hypr::WindowAction::Float, "Toggled floating for"),
             WindowOp::MoveToWorkspace => {
@@ -652,7 +682,7 @@ impl Hands {
                     .ok_or_else(|| anyhow!("Say which workspace number (1-99)."))?;
                 (hypr::WindowAction::MoveTo(ws), "Moved")
             }
-            WindowOp::List => unreachable!("handled above"),
+            WindowOp::List | WindowOp::Close | WindowOp::CloseWorkspace => unreachable!("handled above"),
         };
         hypr::dispatch(&self.runner, &hypr::window_expr(action, &c.address)?).await?;
         let suffix = match action {
@@ -2340,6 +2370,20 @@ mod tests {
     }
 
     #[test]
+    fn closed_windows_are_named_naturally() {
+        let all = hypr::parse_clients(
+            r#"[{"address":"0x1","class":"brave-browser","title":"a","workspace":{"id":1,"name":"1"}},
+               {"address":"0x2","class":"brave-browser","title":"b","workspace":{"id":1,"name":"1"}},
+               {"address":"0x3","class":"kitty","title":"c","workspace":{"id":1,"name":"1"}}]"#,
+        )
+        .unwrap();
+        let by = |c: &str| all.iter().filter(|w| w.class == c).collect::<Vec<_>>();
+        assert_eq!(windows_phrase(&by("kitty")), "kitty");
+        assert_eq!(windows_phrase(&by("brave-browser")), "2 brave-browser windows");
+        assert_eq!(windows_phrase(&all.iter().collect::<Vec<_>>()), "brave-browser and kitty");
+    }
+
+    #[test]
     fn first_request_skips_notices_and_scripted_runs() {
         let d = scratch("transcript");
         let p = d.join("s.jsonl");
@@ -2375,5 +2419,23 @@ mod tests {
         assert_eq!(got("~/Projects/oss"), Path::new("Projects/oss"));
         assert!(find_project(&home, "zzz nothing").is_err());
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// "Brave", "3 Brave windows", "Brave and kitty" — what a close just closed.
+fn windows_phrase(ws: &[&hypr::Client]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for w in ws {
+        if !names.contains(&w.short_class()) {
+            names.push(w.short_class());
+        }
+    }
+    match (names.as_slice(), ws.len()) {
+        ([one], 1) => (*one).to_owned(),
+        ([one], n) => format!("{n} {one} windows"),
+        (many, _) => {
+            let (last, rest) = many.split_last().expect("non-empty");
+            format!("{} and {last}", rest.join(", "))
+        }
     }
 }

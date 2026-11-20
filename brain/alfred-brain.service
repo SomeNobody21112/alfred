@@ -1,0 +1,11 @@
+[Unit]
+Description=Alfred brain router (fast commands, free-model fallback chain, multi-step tasks, companion)
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/Projects/voice-agent/alfred/brain/alfred_brain.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
