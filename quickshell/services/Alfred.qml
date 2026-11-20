@@ -20,6 +20,7 @@ Singleton {
     property real level: 0          // mic RMS (int16 scale)
     property real score: 0          // latest wake-word confidence, 0..1
     property bool listening: false  // follow-up window open (no wake word needed)
+    property bool asleep: false     // deep sleep: only "Alfred, wake up" brings him back
     property real lastWake: 0       // unix seconds
     property var events: []
     property var turns: []
@@ -28,6 +29,7 @@ Singleton {
 
     // What the orb shows.
     readonly property string mode: !online ? "offline"
+        : asleep ? "sleeping"
         : (listening || daemonState === "AssistantRecording") ? "listening"
         : daemonState === "AssistantThinking" ? (phase === "synthesising" ? "synthesising" : "thinking")
         : daemonState === "AssistantSpeaking" ? "speaking"
@@ -40,6 +42,7 @@ Singleton {
     readonly property var modeText: ({
         "offline": ["Offline", "The Alfred sidecar isn't running"],
         "asleep": ["Asleep", "Say \"Alfred\" to wake him"],
+        "sleeping": ["Deep sleep", "Say \"Alfred, wake up\""],
         "listening": ["Listening", "Go ahead, sir"],
         "thinking": ["Thinking", "Working on it"],
         "synthesising": ["Composing", "Finding the words"],
@@ -63,6 +66,7 @@ Singleton {
         onTriggered: root.get("/state?lite", s => {
             root.daemonState = s.state; root.phase = s.phase; root.level = s.level;
             root.score = s.score; root.listening = s.listening; root.lastWake = s.lastWake;
+            root.asleep = s.asleep ?? false;
         })
     }
     Timer {

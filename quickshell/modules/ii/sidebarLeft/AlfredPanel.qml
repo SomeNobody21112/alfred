@@ -187,7 +187,7 @@ Item {
                     MaterialSymbol {
                         iconSize: Appearance.font.pixelSize.normal
                         text: ({ "wake": "hearing", "listen": "mic", "reply": "record_voice_over",
-                                 "sleep": "bedtime", "false-wake": "hearing_disabled", "error": "error",
+                                 "sleep": "bedtime", "asleep": "do_not_disturb_on", "false-wake": "hearing_disabled", "error": "error",
                                  "todo": "task_alt", "negative": "graphic_eq" })[ev.modelData.kind] ?? "circle"
                         color: ev.modelData.kind === "error" || ev.modelData.kind === "false-wake"
                             ? Appearance.colors.colError : Appearance.colors.colPrimary

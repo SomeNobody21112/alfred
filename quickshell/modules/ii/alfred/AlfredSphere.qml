@@ -4,6 +4,7 @@ import qs.services
 /**
  * Alfred's dot sphere. Each state has its own motion, blended smoothly:
  *  asleep        slow drift, breathing, dimmed
+ *  sleeping      deep sleep: barely turning, dim, slow breath
  *  listening     steady spin, surface ripples with your voice level
  *  thinking      contracts and swirls (equator spins faster than the poles)
  *  synthesising  dots gather into a spinning ring as the words form
@@ -21,6 +22,7 @@ Canvas {
     readonly property var targets: ({
         "offline":      { spin: 0.10, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.80, alpha: 0.25, breathe: 0.5 },
         "asleep":       { spin: 0.22, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.86, alpha: 0.55, breathe: 1 },
+        "sleeping":     { spin: 0.06, swirl: 0, ring: 0, wave: 0, ripple: 0, scale: 0.78, alpha: 0.30, breathe: 0.6 },
         "listening":    { spin: 0.55, swirl: 0, ring: 0, wave: 0, ripple: 1, scale: 0.94, alpha: 1.00, breathe: 0.3 },
         "thinking":     { spin: 1.40, swirl: 1, ring: 0, wave: 0, ripple: 0, scale: 0.80, alpha: 0.95, breathe: 0 },
         "synthesising": { spin: 1.10, swirl: 0.3, ring: 1, wave: 0, ripple: 0, scale: 0.92, alpha: 1.00, breathe: 0 },
