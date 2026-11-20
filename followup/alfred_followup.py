@@ -265,21 +265,6 @@ def wav_bytes(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
-def edit_distance(a: str, b: str) -> int:
-    d = list(range(len(b) + 1))
-    for i, x in enumerate(a, 1):
-        prev, d[0] = d[0], i
-        for j, y in enumerate(b, 1):
-            prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (x != y))
-    return d[-1]
-
-
-def heard_alfred(text: str) -> bool:
-    """Whisper spells the name a few ways ("Alfred", "Al Fred", "Alfread")."""
-    w = re.findall(r"[a-z]+", text.lower())
-    return any(len(c) >= 4 and edit_distance(c, "alfred") <= 2 for c in w + [a + b for a, b in zip(w, w[1:])])
-
-
 def transcribe(pcm: bytes):
     """Whisper's text for a short clip, or None if it couldn't run (no key, offline, rate limit)."""
     try:
@@ -296,18 +281,6 @@ def transcribe(pcm: bytes):
     except Exception as e:
         print(f"transcription skipped: {e}", flush=True)
         return None
-
-
-def verify_wake(pcm: bytes):
-    """(said_alfred, transcript). said_alfred is None when the check couldn't run,
-    and then the wake stands: better a false wake than ignoring sir."""
-    text = transcribe(pcm)
-    return (None, "") if text is None else (heard_alfred(text), text)
-
-
-def wake_word_just_fired() -> bool:
-    """A wake-word wake (not an F8 press) in the last few seconds."""
-    return time.time() - next((e["t"] for e in reversed(EVENTS) if e["kind"] == "wake"), 0) < 4
 
 
 def guard_wake(pre_wake: bytes) -> bool:
@@ -329,8 +302,9 @@ def guard_wake(pre_wake: bytes) -> bool:
 
 def on_wake() -> None:
     """Runs the moment the wake model fires (from the journal, not the 0.3 s state
-    poll, which missed short commands). Asleep: only "wake up" counts. Awake:
-    Whisper must hear "Alfred" in the audio that fired it, or the wake is cancelled."""
+    poll, which missed short commands). Only acts while asleep: then only "wake up" counts.
+    (Awake wakes are not second-guessed: Whisper missed sir's own "Alfred" most of the time,
+    and with "Alfred" as a hint it invented the name from silence.)"""
     if STATUS["asleep"]:
         subprocess.run(["fono", "cancel"], capture_output=True)
         time.sleep(WAKE_LISTEN_S)  # "Alfred, wake up" is said in one breath; the ring keeps it
@@ -343,17 +317,7 @@ def on_wake() -> None:
                            text=True, capture_output=True, timeout=30)
             FOLLOW_UP.set()
         else:
-            if text and not heard_alfred(text):
-                save_negative(pcm)
             log("asleep", f"stayed asleep (heard \"{text[:50]}\"); say \"Alfred, wake up\"")
-        return
-    time.sleep(0.3)  # the tail of the word
-    pcm = RING.snapshot()
-    said, text = verify_wake(pcm)
-    if said is False and fsm_state() != "Idle":
-        subprocess.run(["fono", "cancel"], capture_output=True)
-        log("false-wake", f"no \"Alfred\" in what I heard (\"{text[:60]}\"), back to sleep")
-        save_negative(pcm)
 
 
 def go_to_sleep(said: str) -> None:
@@ -549,11 +513,6 @@ def self_test() -> None:
     for s in ["thank you, now open firefox", "no, open the other folder", "Yo Alfred.", "",
               "what's the weather", "okay start Claude on the alfred project and fix the wake loop"]:
         assert not dismissed(s), s
-    # second-stage wake check: names Whisper writes for "Alfred" pass, video chatter doesn't
-    for s in [" Alfred", " Yo Alfred.", " Hey man Alfred", "Al Fred, open Brave", "Alfread?"]:
-        assert heard_alfred(s), s
-    for s in [" Thank you.", " Okay.", " and probably", "It's the best city in the world.", "", "I am a good salesman"]:
-        assert not heard_alfred(s), s
     assert wav_bytes(b"\0\0" * 16)[:4] == b"RIFF"
     # deep sleep: asked to sleep vs. ordinary requests; and what wakes him
     for s in ["Go to sleep.", "Goodnight Alfred", "good night sir", "Alfred, go to sleep now", "Stop listening.",
