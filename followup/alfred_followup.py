@@ -13,7 +13,12 @@ It also keeps the last few seconds of mic audio. Every wake-word wake is
 double-checked: that audio goes to Whisper, and if "Alfred" isn't in it (a
 video or someone in the room fooled the wake model) the wake is cancelled at
 once. Clips of false wakes are saved to NEG_DIR as hard negatives for the next
-wake-word retrain. Stdlib only.
+wake-word retrain.
+
+Deep sleep: "go to sleep" / "goodnight" / "stop listening" puts him to sleep
+until sir says "Alfred, wake up". While asleep every wake is cancelled at
+once and only "wake up" in the next breath brings him back (an F8 press still
+works). The state is a file, so it survives restarts. Stdlib only.
 
 Run: python3 alfred_followup.py           (needs the fono daemon running)
 Test: python3 alfred_followup.py --self-test
@@ -51,9 +56,12 @@ START_RATIO, END_RATIO = 4.0, 2.5
 MIN_SPEECH_RMS = 300        # absolute floor so a near-silent room can't trigger
 SPEECH_CONFIRM = 8          # 160 ms of loud frames = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
+THINK_MAX_S = 45.0          # a reply still "thinking" this long is stuck: cancel it
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
 NEG_DIR = Path.home() / "Projects/voice-agent/fono/calibration/wakeword/neg-hard"
 SECRETS = Path.home() / ".config/fono/secrets.toml"   # Fono's own Groq key
+SLEEP_FILE = Path.home() / ".local/state/alfred/asleep"   # exists = deep sleep
+WAKE_LISTEN_S = 2.0         # while asleep: how long after "Alfred" to wait for "wake up"
 VERIFY_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 HERE = Path(__file__).resolve().parent
 SIGNOFFS = sorted((HERE / "signoff").glob("*.wav"))   # pre-rendered, so no TTS quota
@@ -62,8 +70,10 @@ TODO_FILE = Path.home() / ".local/state/quickshell/user/todo.json"  # the sideba
 DASH_ADDR = ("127.0.0.1", 7342)
 
 # Shared with the dashboard thread (GIL-atomic dict/deque updates are enough here).
-STATUS = {"state": "", "phase": "", "level": 0.0, "score": 0.0, "listening": False}
+STATUS = {"state": "", "phase": "", "level": 0.0, "score": 0.0, "listening": False, "asleep": SLEEP_FILE.exists()}
 EVENTS = collections.deque(maxlen=80)
+RING = None                       # MicRing, set in main()
+FOLLOW_UP = threading.Event()     # woken from deep sleep: main loop opens a listening window
 
 
 def log(kind: str, text: str) -> None:
@@ -218,6 +228,22 @@ def dismissed(text: str) -> bool:
     return 0 < len(words) <= 7 and bool(DISMISS.match(" ".join(words)))
 
 
+SLEEP_ASK = re.compile(r"\bgo (back )?to (sleep|bed)\b|^(alfred )?sleep\b|\bsleep (now|mode)\b|\bgood ?night\b|"
+                       r"\bstop listening\b|\btake a nap\b", re.I)
+WAKE_ASK = re.compile(r"\bwake ?(up|y)\b|\brise and shine\b|\bget up\b", re.I)
+
+
+def asks_sleep(text: str) -> bool:
+    words = re.sub(r"[^\w\s']", " ", text).split()
+    return 0 < len(words) <= 8 and bool(SLEEP_ASK.search(" ".join(words)))
+
+
+def set_asleep(asleep: bool) -> None:
+    SLEEP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SLEEP_FILE.touch() if asleep else SLEEP_FILE.unlink(missing_ok=True)
+    STATUS["asleep"] = asleep
+
+
 def last_user_words(max_age_s: float = 120) -> str:
     """What sir said last, from Fono's own conversation log (read-only)."""
     try:
@@ -254,9 +280,8 @@ def heard_alfred(text: str) -> bool:
     return any(len(c) >= 4 and edit_distance(c, "alfred") <= 2 for c in w + [a + b for a, b in zip(w, w[1:])])
 
 
-def verify_wake(pcm: bytes):
-    """(said_alfred, transcript). said_alfred is None when the check couldn't run,
-    and then the wake stands: better a false wake than ignoring sir."""
+def transcribe(pcm: bytes):
+    """Whisper's text for a short clip, or None if it couldn't run (no key, offline, rate limit)."""
     try:
         sec = tomllib.loads(SECRETS.read_text())
         key = sec.get("GROQ_API_KEY") or sec.get("keys", {}).get("GROQ_API_KEY")
@@ -267,11 +292,22 @@ def verify_wake(pcm: bytes):
                  f'Content-Type: audio/wav\r\n\r\n').encode() + wav_bytes(pcm) + f"\r\n--{b}--\r\n".encode()
         req = urllib.request.Request(VERIFY_URL, body, {"Authorization": f"Bearer {key}", "User-Agent": "alfred-followup",
                                                         "Content-Type": f"multipart/form-data; boundary={b}"})
-        text = json.load(urllib.request.urlopen(req, timeout=4))["text"].strip()
-    except Exception as e:  # no key, offline, rate limit: let the wake stand
-        print(f"wake check skipped: {e}", flush=True)
-        return None, ""
-    return heard_alfred(text), text
+        return json.load(urllib.request.urlopen(req, timeout=4))["text"].strip()
+    except Exception as e:
+        print(f"transcription skipped: {e}", flush=True)
+        return None
+
+
+def verify_wake(pcm: bytes):
+    """(said_alfred, transcript). said_alfred is None when the check couldn't run,
+    and then the wake stands: better a false wake than ignoring sir."""
+    text = transcribe(pcm)
+    return (None, "") if text is None else (heard_alfred(text), text)
+
+
+def wake_word_just_fired() -> bool:
+    """A wake-word wake (not an F8 press) in the last few seconds."""
+    return time.time() - next((e["t"] for e in reversed(EVENTS) if e["kind"] == "wake"), 0) < 4
 
 
 def guard_wake(pre_wake: bytes) -> bool:
@@ -280,15 +316,6 @@ def guard_wake(pre_wake: bytes) -> bool:
     and keep the audio that fooled the wake model. True = it was cancelled.
     (A VAD here calibrated its noise floor on the user's own voice right after
     "Alfred" and cancelled real commands.)"""
-    # Only wake-word wakes are checked; an F8 press is never second-guessed.
-    last_wake = next((e["t"] for e in reversed(EVENTS) if e["kind"] == "wake"), 0)
-    if time.time() - last_wake < 4 and len(pre_wake) >= RATE:
-        said, text = verify_wake(pre_wake)
-        if said is False and fsm_state() != "Idle":
-            subprocess.run(["fono", "cancel"], capture_output=True)
-            log("false-wake", f"no \"Alfred\" in what I heard (\"{text[:60]}\"), back to sleep")
-            save_negative(pre_wake)
-            return True
     deadline = time.monotonic() + WAKE_MAX_S
     while fsm_state() == "AssistantRecording":
         if time.monotonic() > deadline:
@@ -300,6 +327,61 @@ def guard_wake(pre_wake: bytes) -> bool:
     return False
 
 
+def on_wake() -> None:
+    """Runs the moment the wake model fires (from the journal, not the 0.3 s state
+    poll, which missed short commands). Asleep: only "wake up" counts. Awake:
+    Whisper must hear "Alfred" in the audio that fired it, or the wake is cancelled."""
+    if STATUS["asleep"]:
+        subprocess.run(["fono", "cancel"], capture_output=True)
+        time.sleep(WAKE_LISTEN_S)  # "Alfred, wake up" is said in one breath; the ring keeps it
+        pcm = RING.snapshot()
+        text = transcribe(pcm) or ""
+        if WAKE_ASK.search(text):
+            set_asleep(False)
+            log("wake", "sir woke me from deep sleep")
+            subprocess.run(["fono", "speak", "stream"], input="I'm here, sir. What can I do for you?",
+                           text=True, capture_output=True, timeout=30)
+            FOLLOW_UP.set()
+        else:
+            if text and not heard_alfred(text):
+                save_negative(pcm)
+            log("asleep", f"stayed asleep (heard \"{text[:50]}\"); say \"Alfred, wake up\"")
+        return
+    time.sleep(0.3)  # the tail of the word
+    pcm = RING.snapshot()
+    said, text = verify_wake(pcm)
+    if said is False and fsm_state() != "Idle":
+        subprocess.run(["fono", "cancel"], capture_output=True)
+        log("false-wake", f"no \"Alfred\" in what I heard (\"{text[:60]}\"), back to sleep")
+        save_negative(pcm)
+
+
+def go_to_sleep(said: str) -> None:
+    """Straight from the transcript, so it works even when the brain fails to reply."""
+    set_asleep(True)
+    subprocess.run(["fono", "cancel"], capture_output=True)
+    log("sleep", f"you said \"{said}\": deep sleep until \"Alfred, wake up\"")
+    subprocess.run(["fono", "speak", "stream"], input="Very good, sir. Goodnight. Say \"Alfred, wake up\" when you need me.",
+                   text=True, capture_output=True, timeout=30)
+
+
+def watch_state() -> None:
+    """Keeps the orb's state fresh while main() is busy in a follow-up window
+    (the orb froze on "composing"), and cancels a reply stuck thinking."""
+    thinking_since = None
+    while True:
+        state = fsm_state()
+        if state != "AssistantThinking":
+            STATUS["phase"], thinking_since = "", None
+        elif thinking_since is None:
+            thinking_since = time.monotonic()
+        elif time.monotonic() - thinking_since > THINK_MAX_S:
+            subprocess.run(["fono", "cancel"], capture_output=True)
+            log("error", f"a reply was stuck thinking for {THINK_MAX_S:.0f}s; cancelled it")
+            thinking_since = None
+        time.sleep(POLL_S)
+
+
 def tail_fono_log() -> None:
     """Wake scores and turn timings from the daemon's journal (wake debug logging is on)."""
     proc = subprocess.Popen(["journalctl", "--user", "-u", "app-fono@autostart", "-f", "-n", "0", "-o", "cat"],
@@ -308,6 +390,10 @@ def tail_fono_log() -> None:
         if m := re.search(r"wake: fired .*score=([\d.]+)", line):
             STATUS["score"] = float(m.group(1))
             log("wake", f"heard \"Alfred\" (confidence {float(m.group(1)):.0%})")
+            if "-> AssistantPressed" in line:
+                threading.Thread(target=on_wake, daemon=True).start()
+        elif (m := re.search(r'STT: "(.*)" stt_ms', line)) and not STATUS["asleep"] and asks_sleep(m.group(1)):
+            threading.Thread(target=go_to_sleep, args=(m.group(1),), daemon=True).start()
         elif m := re.search(r"wake: candidate max_score=([\d.]+)", line):
             STATUS["score"] = float(m.group(1))
         elif "THINKING → SYNTHESISING" in line:
@@ -398,8 +484,10 @@ class Dashboard(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    ring = MicRing()
+    global RING
+    ring = RING = MicRing()
     threading.Thread(target=tail_fono_log, daemon=True).start()
+    threading.Thread(target=watch_state, daemon=True).start()
     server = http.server.ThreadingHTTPServer(DASH_ADDR, Dashboard)  # loopback only
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log("start", f"dashboard on http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")
@@ -409,7 +497,13 @@ def main() -> None:
         STATUS["state"] = state
         if state != "AssistantThinking":
             STATUS["phase"] = ""
-        if prev == "AssistantSpeaking" and state == "Idle":
+        if FOLLOW_UP.is_set() and state == "Idle":
+            FOLLOW_UP.clear()
+            spoke = follow_up_turn()
+            state = fsm_state()
+        elif STATUS["asleep"]:
+            spoke = False  # the wake thread handles everything while asleep
+        elif prev == "AssistantSpeaking" and state == "Idle":
             said = last_user_words()
             if spoke and dismissed(said):
                 log("sleep", f"you said \"{said}\", back to sleep")
@@ -461,6 +555,17 @@ def self_test() -> None:
     for s in [" Thank you.", " Okay.", " and probably", "It's the best city in the world.", "", "I am a good salesman"]:
         assert not heard_alfred(s), s
     assert wav_bytes(b"\0\0" * 16)[:4] == b"RIFF"
+    # deep sleep: asked to sleep vs. ordinary requests; and what wakes him
+    for s in ["Go to sleep.", "Goodnight Alfred", "good night sir", "Alfred, go to sleep now", "Stop listening.",
+              "sleep", "Sleep now, Alfred.", "go to bed alfred", "Alfred, sleep."]:
+        assert asks_sleep(s), s
+    for s in ["That's all.", "thanks", "set a sleep timer for 20 minutes and play some music please",
+              "what time should I sleep", "remind me to sleep at 11", ""]:
+        assert not asks_sleep(s), s
+    for s in [" Alfred, wake up.", "Wake up Alfred", "Alfred wakey wakey", "rise and shine"]:
+        assert WAKE_ASK.search(s), s
+    for s in [" Thank you.", "It's the best city in the world.", "Alfred, open Brave", "I woke up late"]:
+        assert not WAKE_ASK.search(s), s
     print("self-test ok")
 
 
