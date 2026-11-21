@@ -377,6 +377,12 @@ def go_to_sleep(said: str) -> None:
 DUCKED: dict = {}  # sink-input index -> volume % to restore
 
 
+def wp_remember(on: bool) -> None:
+    """WirePlumber saves each app's stream volume; off while ducked, or an app that reopens its stream
+    mid-duck (Brave does on pause/seek) misses the restore and starts at 20% forever after. Runtime only."""
+    subprocess.run(["wpctl", "settings", "node.stream.restore-props", "true" if on else "false"], capture_output=True)
+
+
 def duck(on: bool) -> None:
     """Turn other apps' audio (Spotify, Brave...) down while Alfred is awake, back up after.
     Per-stream, so Alfred's own voice stays at full volume; streams that start later are left alone."""
@@ -395,11 +401,15 @@ def duck(on: bool) -> None:
                 continue  # echo-cancel plumbing, Alfred's own voice, his sign-off clips
             vol = min(int(str(v["value_percent"]).rstrip("%")) for v in st["volume"].values())
             if vol > DUCK_TO:
+                if not DUCKED:
+                    wp_remember(False)
                 DUCKED[st["index"]] = vol
                 subprocess.run(["pactl", "set-sink-input-volume", str(st["index"]), f"{DUCK_TO}%"], capture_output=True)
     elif not on:
         for idx, vol in DUCKED.items():  # a stream that ended meanwhile just fails quietly
             subprocess.run(["pactl", "set-sink-input-volume", str(idx), f"{vol}%"], capture_output=True)
+        if DUCKED:
+            wp_remember(True)
         DUCKED.clear()
 
 
@@ -552,6 +562,7 @@ def main() -> None:
     threading.Thread(target=watch_state, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so a restart never leaves the music quiet
     atexit.register(duck, False)
+    wp_remember(True)  # a crash or SIGKILL mid-duck would otherwise leave it off until wireplumber restarts
     server = http.server.ThreadingHTTPServer(DASH_ADDR, Dashboard)  # loopback only
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log("start", f"dashboard on http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")
