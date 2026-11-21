@@ -198,8 +198,11 @@ def wire_messages(messages: list, url: str) -> list:
 
 
 def strip_thoughts(text: str) -> str:
-    """Gemma writes its reasoning inline as <thought>...</thought>; never speak it."""
-    return re.sub(r"<(thought|think)>.*?(</\1>|$)", "", text, flags=re.S | re.I).strip()
+    """Only words meant to be heard: drops inline reasoning (Gemma's <thought>...</thought>),
+    tool calls a model wrote out as text ("call: news(query=...)") and markdown symbols."""
+    text = re.sub(r"<(thought|think)>.*?(</\1>|$)", "", text, flags=re.S | re.I)
+    text = re.sub(r"(?im)^\s*(call|tool_call|function)\s*:\s*\w+\(.*\)\s*$", "", text)
+    return re.sub(r"[*_#`]+", "", text).strip()
 
 
 def chat(messages: list, tools=None, chain=CHAIN, timeout: float = 25, max_tokens: int = 1024):
@@ -784,7 +787,6 @@ GEMINI_TTS = "https://generativelanguage.googleapis.com/v1beta/models/{}:generat
 VOICES = [("groq-troy", "groq", "canopylabs/orpheus-v1-english")] + [
     (f"gemini-{m}", "gemini", m) for m in
     ("gemini-2.5-flash-preview-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts")]
-BUTLER_STYLE = "Say this as a refined, dry-witted English butler, warmly and unhurried: "
 
 
 def parse_wav(b: bytes) -> tuple:
@@ -815,9 +817,8 @@ def tts_once(kind: str, model: str, text: str, key: str) -> tuple:
             "Content-Type": "application/json", "Authorization": f"Bearer {key}", "User-Agent": UA})
         return parse_wav(urllib.request.urlopen(req, timeout=20).read())
     plain_text = re.sub(r"<(sigh|chuckle|laugh|groan|gasp|yawn|cough|sniffle)>", "", text).strip()
-    # The lite TTS models read the style line aloud (2/2 in a Whisper check); the others follow it.
-    style = "" if "lite" in model else BUTLER_STYLE
-    body = {"contents": [{"parts": [{"text": style + plain_text}]}], "generationConfig": {
+    # Only the words to speak: every Gemini TTS model has read a style line aloud at some point.
+    body = {"contents": [{"parts": [{"text": plain_text}]}], "generationConfig": {
         "responseModalities": ["AUDIO"],
         "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Charon"}}}}}
     req = urllib.request.Request(GEMINI_TTS.format(model), json.dumps(body).encode(), {
@@ -1079,6 +1080,8 @@ def self_test() -> None:
     assert "extra_content" not in hist[0]["tool_calls"][0]          # the input is left alone
     assert strip_thoughts("<thought>The user greets me.\nI am Alfred.</thought>Very well, sir.") == "Very well, sir."
     assert strip_thoughts("<thought>never closed") == ""
+    assert strip_thoughts('call: news(query="GTA 6")\nVery good, sir.') == "Very good, sir."
+    assert strip_thoughts("I see you are watching *Supernatural*.") == "I see you are watching Supernatural."
     assert retry_after('"retryDelay": "43522s"') == 43522
     assert retry_after("Please try again in 1m30.5s") == 90.5
     now = datetime(2026, 11, 21, 1, 30)
