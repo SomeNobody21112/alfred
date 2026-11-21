@@ -51,6 +51,12 @@ import uuid
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
+import socket
+
+# This Wi-Fi hands out IPv6 that doesn't route: urllib waited ~30 s per IPv6 address before trying
+# IPv4 (Gemini replies took 200 s, Alfred went silent). Try IPv4 addresses first.
+_getaddrinfo = socket.getaddrinfo
+socket.getaddrinfo = lambda *a, **k: sorted(_getaddrinfo(*a, **k), key=lambda r: r[0] != socket.AF_INET)
 
 ADDR = ("127.0.0.1", 7343)
 VOICE_ADDR = ("127.0.0.1", 10210)           # Wyoming TTS for Fono ([tts.wyoming])
@@ -558,7 +564,8 @@ def answer(req: dict, emit, retrying: bool = False) -> bool:
         msg, used = chat(msgs, offered or None)
         if msg is None:
             log("all models failed:", used)
-            if fresh and said and not retrying:
+            # Only Fono's real turns (they always carry the tools); test/eval requests must never be spoken later.
+            if fresh and said and tools and not retrying:
                 remember_pending(messages, said)
             emit("text", "I'm terribly sorry, sir, my thinking is unavailable for the moment. I've made a note of "
                          "it and will see to it the moment I'm able." if fresh else
@@ -614,6 +621,7 @@ def retry_pending() -> None:
         write_json(PENDING_FILE, pend)
         log("pending", "finished", repr(p["text"]))
         final = next((v for v in reversed(said) if isinstance(v, str) and v), "")
+        final = " ".join(re.split(r"(?<=[.!?])\s+", final)[:2])[:300]  # a late answer is a reminder, not a lecture
         say(f"Sir, a little while ago you asked: {p['text']}. {final or 'That is done now.'}")
 
 
@@ -807,7 +815,9 @@ def tts_once(kind: str, model: str, text: str, key: str) -> tuple:
             "Content-Type": "application/json", "Authorization": f"Bearer {key}", "User-Agent": UA})
         return parse_wav(urllib.request.urlopen(req, timeout=20).read())
     plain_text = re.sub(r"<(sigh|chuckle|laugh|groan|gasp|yawn|cough|sniffle)>", "", text).strip()
-    body = {"contents": [{"parts": [{"text": BUTLER_STYLE + plain_text}]}], "generationConfig": {
+    # The lite TTS models read the style line aloud (2/2 in a Whisper check); the others follow it.
+    style = "" if "lite" in model else BUTLER_STYLE
+    body = {"contents": [{"parts": [{"text": style + plain_text}]}], "generationConfig": {
         "responseModalities": ["AUDIO"],
         "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Charon"}}}}}
     req = urllib.request.Request(GEMINI_TTS.format(model), json.dumps(body).encode(), {

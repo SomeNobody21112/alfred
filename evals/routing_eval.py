@@ -96,6 +96,11 @@ CASES = [
     ("news-top", "what's in the news today", "news", {}),
     ("news-score", "who won the India cricket match yesterday", "news", {"query": "india"}),
     ("news-movie", "when is the new Dune movie coming out", ["news", "lookup"], {}),
+    ("chat-feel", "did you miss me", None, {}),
+    ("chat-news", "I got the job!", None, {}),
+    # speech recognition mishearings the model should silently correct
+    ("mishear-gta", "do you know GDS 6 is out", ["news", "lookup", "think"], {"query": lambda v: "gta" in str(v).lower() or "grand theft" in str(v).lower()}),
+    ("mishear-song", "play loser by tame and pala", "media", {"action": "play", "song": lambda v: "impala" in str(v).lower()}),
     # in the background: the music plays, no window
     ("bg-song", "play Believer in the background", "media", {"song": "believer", "background": True}),
     ("bg-spotify", "open Spotify in the background, don't show it", ["open_app", "media"], {"background": True}),

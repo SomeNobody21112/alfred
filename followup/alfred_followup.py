@@ -28,6 +28,7 @@ Run: python3 alfred_followup.py           (needs the fono daemon running)
 Test: python3 alfred_followup.py --self-test
 """
 import array
+import atexit
 import collections
 import http.server
 import io
@@ -35,6 +36,7 @@ import json
 import math
 import random
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -46,6 +48,12 @@ import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
+import socket
+
+# This Wi-Fi hands out IPv6 that doesn't route: urllib waited ~30 s per IPv6 address before trying
+# IPv4 (Gemini replies took 200 s, Alfred went silent). Try IPv4 addresses first.
+_getaddrinfo = socket.getaddrinfo
+socket.getaddrinfo = lambda *a, **k: sorted(_getaddrinfo(*a, **k), key=lambda r: r[0] != socket.AF_INET)
 
 MIC = "alfred_mic"          # PipeWire noise-suppressed source (60-alfred-mic.conf)
 RATE = 16000
@@ -60,6 +68,8 @@ START_RATIO, END_RATIO = 4.0, 2.5
 MIN_SPEECH_RMS = 300        # absolute floor so a near-silent room can't trigger
 SPEECH_CONFIRM = 8          # 160 ms of loud frames = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
+DUCK_TO = 20                # other apps' volume (%) while Alfred listens or talks
+DUCK_HOLD_S = 1.5           # Idle this long before restoring (bridges reply -> follow-up window)
 THINK_MAX_S = 90.0          # a reply still "thinking" this long is stuck (multi-step tasks run ~30 s)
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
 ASLEEP_HEAR_S = 8.0         # asleep: "wake up" anywhere in the last 8 s counts (Fono can fire late)
@@ -364,15 +374,52 @@ def go_to_sleep(said: str) -> None:
                    text=True, capture_output=True, timeout=30)
 
 
+DUCKED: dict = {}  # sink-input index -> volume % to restore
+
+
+def duck(on: bool) -> None:
+    """Turn other apps' audio (Spotify, Brave...) down while Alfred is awake, back up after.
+    Per-stream, so Alfred's own voice stays at full volume; streams that start later are left alone."""
+    if on and not DUCKED:
+        try:
+            streams = json.loads(subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"],
+                                                capture_output=True, text=True, timeout=3).stdout or "[]")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return
+        for st in streams:
+            p = st.get("properties", {})
+            name = p.get("application.name")
+            # Fono speaks through pw-play (application.name "pw-play", no binary); ducking it once also made
+            # WirePlumber remember 20% for every later reply.
+            if not name or name in ("fono", "pw-play") or p.get("application.process.binary") in ("fono", "pw-play"):
+                continue  # echo-cancel plumbing, Alfred's own voice, his sign-off clips
+            vol = min(int(str(v["value_percent"]).rstrip("%")) for v in st["volume"].values())
+            if vol > DUCK_TO:
+                DUCKED[st["index"]] = vol
+                subprocess.run(["pactl", "set-sink-input-volume", str(st["index"]), f"{DUCK_TO}%"], capture_output=True)
+    elif not on:
+        for idx, vol in DUCKED.items():  # a stream that ended meanwhile just fails quietly
+            subprocess.run(["pactl", "set-sink-input-volume", str(idx), f"{vol}%"], capture_output=True)
+        DUCKED.clear()
+
+
 def watch_state() -> None:
     """Keeps the orb's state fresh while main() is busy in a follow-up window
     (the orb froze on "composing"), and cancels a reply stuck thinking."""
-    thinking_since = None
+    thinking_since, idle_since = None, time.monotonic()
     while True:
         if STATUS["muted"]:
+            duck(False)
             time.sleep(POLL_S)
             continue
         state = fsm_state()
+        if state not in ("Idle", "") and not STATUS["asleep"]:
+            idle_since = None
+            duck(True)
+        elif idle_since is None:
+            idle_since = time.monotonic()
+        elif time.monotonic() - idle_since > DUCK_HOLD_S:
+            duck(False)
         if state != "AssistantThinking":
             STATUS["phase"], thinking_since = "", None
         elif thinking_since is None:
@@ -503,6 +550,8 @@ def main() -> None:
     ring = RING = MicRing()
     threading.Thread(target=tail_fono_log, daemon=True).start()
     threading.Thread(target=watch_state, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so a restart never leaves the music quiet
+    atexit.register(duck, False)
     server = http.server.ThreadingHTTPServer(DASH_ADDR, Dashboard)  # loopback only
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log("start", f"dashboard on http://{DASH_ADDR[0]}:{DASH_ADDR[1]}")
