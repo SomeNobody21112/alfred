@@ -24,12 +24,13 @@ Deep sleep button (sidebar, POST /deep-sleep): for noisy places. Fono is
 stopped and the mic ring closed, so nothing is heard at all, not even "wake up"
 or F8; only the button brings him back. Also a file, so it survives restarts.
 
-Run: python3 alfred_followup.py           (needs the fono daemon running)
-Test: python3 alfred_followup.py --self-test
+Run: ~/.venvs/alfred/bin/python alfred_followup.py   (needs the fono daemon; numpy + onnxruntime)
+Test: ~/.venvs/alfred/bin/python alfred_followup.py --self-test
 """
 import array
 import atexit
 import collections
+import difflib
 import http.server
 import io
 import json
@@ -50,6 +51,9 @@ from datetime import datetime
 from pathlib import Path
 import socket
 
+import numpy as np
+import onnxruntime  # from ~/.venvs/alfred (the unit runs that python)
+
 # This Wi-Fi hands out IPv6 that doesn't route: urllib waited ~30 s per IPv6 address before trying
 # IPv4 (Gemini replies took 200 s, Alfred went silent). Try IPv4 addresses first.
 _getaddrinfo = socket.getaddrinfo
@@ -63,15 +67,15 @@ SETTLE_S = 0.3              # let Alfred's last word fade before listening
 WAIT_SPEECH_S = 8.0         # silence this long after a reply = conversation over
 END_SILENCE_S = 1.0         # pause that ends the user's turn
 MAX_TURN_S = 30.0           # hard cap on one follow-up turn
-CALIB_FRAMES = 10           # first 200 ms = noise floor
-START_RATIO, END_RATIO = 4.0, 2.5
-MIN_SPEECH_RMS = 300        # absolute floor so a near-silent room can't trigger
-SPEECH_CONFIRM = 8          # 160 ms of loud frames = speech started
+VAD_CHUNK = 512             # Silero VAD's fixed chunk: 32 ms at 16 kHz
+SPEECH_PROB, QUIET_PROB = 0.5, 0.35   # Silero speech probability: start / end of speech
+SPEECH_CONFIRM = 8          # 256 ms of speech chunks = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
 DUCK_TO = 20                # other apps' volume (%) while Alfred listens or talks
 DUCK_HOLD_S = 1.5           # Idle this long before restoring (bridges reply -> follow-up window)
 THINK_MAX_S = 90.0          # a reply still "thinking" this long is stuck (multi-step tasks run ~30 s)
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
+STT_WAIT_S = 6.0            # how long to wait for Fono's transcript of a follow-up turn
 ASLEEP_HEAR_S = 8.0         # asleep: "wake up" anywhere in the last 8 s counts (Fono can fire late)
 NEG_DIR = Path.home() / "Projects/voice-agent/fono/calibration/wakeword/neg-hard"
 SECRETS = Path.home() / ".config/fono/secrets.toml"   # Fono's own Groq key
@@ -92,7 +96,15 @@ STATUS = {"state": "", "phase": "", "level": 0.0, "score": 0.0, "listening": Fal
 EVENTS = collections.deque(maxlen=80)
 RING = None                       # MicRing, set in main()
 LAST_FIRE = 0.0                   # monotonic time the wake model last fired
+LAST_CANCEL = 0.0                 # monotonic time we last cancelled a turn
+LAST_STT = (0.0, "")              # (monotonic time, text) of Fono's latest transcript
 FOLLOW_UP = threading.Event()     # woken from deep sleep: main loop opens a listening window
+
+
+def fono_cancel(**kw) -> None:
+    global LAST_CANCEL
+    LAST_CANCEL = time.monotonic()
+    subprocess.run(["fono", "cancel"], capture_output=True, **kw)
 
 
 def log(kind: str, text: str) -> None:
@@ -145,34 +157,54 @@ def rms(frame) -> float:
     return math.sqrt(sum(x * x for x in frame) / len(frame)) if frame else 0.0
 
 
-class TurnDetector:
-    """Energy VAD over 20 ms frames: returns 'done', 'no_speech' or None (keep going)."""
+class SileroVAD:
+    """Speech probability of each 32 ms chunk (Silero VAD v5, MIT licence, silero_vad.onnx).
+    Replaces a loudness check: when its 200 ms noise floor caught Alfred's own tail or music,
+    it heard 5/40 of sir's answers; Silero 40/40 (evals/followup_vad_eval.py)."""
 
     def __init__(self):
-        self.floor_samples, self.floor = [], None
-        self.loud = 0
+        opts = onnxruntime.SessionOptions()
+        opts.inter_op_num_threads = opts.intra_op_num_threads = 1
+        self.session = onnxruntime.InferenceSession(str(HERE / "silero_vad.onnx"), opts,
+                                                    providers=["CPUExecutionProvider"])
+        self.reset()
+
+    def reset(self) -> None:
+        self.state = np.zeros((2, 1, 128), np.float32)
+        self.context = np.zeros((1, 64), np.float32)  # the model expects the last 64 samples prepended
+
+    def __call__(self, raw: bytes) -> float:
+        x = np.frombuffer(raw, np.int16).astype(np.float32)[None] / 32768
+        x = np.concatenate([self.context, x], axis=1)
+        prob, self.state = self.session.run(None, {"input": x, "state": self.state, "sr": np.array(RATE, np.int64)})
+        self.context = x[:, -64:]
+        return float(prob[0][0])
+
+
+VAD = SileroVAD()  # one session; follow_up_turn() resets its state per turn
+
+
+class TurnDetector:
+    """Speech probability per 32 ms chunk in: returns 'done', 'no_speech' or None (keep going)."""
+
+    def __init__(self):
+        self.run = 0
         self.speaking = False
         self.quiet_frames = 0
         self.frames = 0
 
-    def feed(self, level: float):
+    def feed(self, prob: float):
         self.frames += 1
-        if self.floor is None:
-            self.floor_samples.append(level)
-            if len(self.floor_samples) >= CALIB_FRAMES:
-                self.floor = max(sorted(self.floor_samples)[len(self.floor_samples) // 2], 1.0)
-            return None
-        elapsed = self.frames * FRAME / RATE
+        elapsed = self.frames * VAD_CHUNK / RATE
         if not self.speaking:
-            self.loud = self.loud + 1 if level > max(self.floor * START_RATIO, MIN_SPEECH_RMS) else 0
-            if self.loud >= SPEECH_CONFIRM:
+            self.run = self.run + 1 if prob >= SPEECH_PROB else 0
+            if self.run >= SPEECH_CONFIRM:
                 self.speaking = True
             elif elapsed >= WAIT_SPEECH_S:
                 return "no_speech"
             return None
-        quiet = level < max(self.floor * END_RATIO, MIN_SPEECH_RMS * 0.6)
-        self.quiet_frames = self.quiet_frames + 1 if quiet else 0
-        if self.quiet_frames * FRAME / RATE >= END_SILENCE_S or elapsed >= MAX_TURN_S:
+        self.quiet_frames = self.quiet_frames + 1 if prob < QUIET_PROB else 0
+        if self.quiet_frames * VAD_CHUNK / RATE >= END_SILENCE_S or elapsed >= MAX_TURN_S:
             return "done"
         return None
 
@@ -208,34 +240,55 @@ def follow_up_turn() -> bool:
         time.sleep(0.05)
     STATUS["listening"] = True
     log("listen", "listening for your answer (no wake word needed)")
-    det, result = TurnDetector(), None
+    det, result, started = TurnDetector(), None, time.monotonic()
+    VAD.reset()
     try:
         while result is None:
-            raw = rec.stdout.read(FRAME * 2)
-            if len(raw) < FRAME * 2:
+            raw = rec.stdout.read(VAD_CHUNK * 2)
+            if len(raw) < VAD_CHUNK * 2:
                 result = "no_speech"
                 break
-            result = det.feed(rms(array.array("h", raw)))
-            if det.frames % 15 == 0 and fsm_state() != "AssistantRecording":
-                if det.speaking:
-                    log("follow-up", "heard you")
-                    return True
-                # Fono's own energy auto-stop sent room noise off as a question: drop the reply.
-                subprocess.run(["fono", "cancel"], capture_output=True)
-                log("sleep", "only noise, back to sleep")
-                return False
+            result = det.feed(VAD(raw))
+            if det.frames % 10 == 0 and fsm_state() != "AssistantRecording":
+                # Fono's own auto-stop ended the turn. Loudness can't tell sir from music or
+                # room noise here (it cancelled real answers), so judge by what Whisper heard.
+                return judge_words(started)
     finally:
         rec.terminate()
         STATUS["listening"] = False
     if result == "done":
         subprocess.run(["fono", "assistant", "release"], capture_output=True)
-        log("follow-up", "heard you")
-        return True
-    subprocess.run(["fono", "cancel"], capture_output=True)
+        return judge_words(started)
+    fono_cancel()
     log("sleep", "no answer, back to sleep")
     if SIGNOFFS:
         subprocess.run(["pw-play", str(random.choice(SIGNOFFS))], capture_output=True, timeout=10)
     return False
+
+
+# What Whisper makes up from noise or silence.
+NOISE_WORDS = {"", "you", "thank you", "thanks for watching", "bye", "so", "uh", "um", "hmm", "oh"}
+
+
+def is_noise(text: str) -> bool:
+    return " ".join(re.sub(r"[^\w\s']", " ", text.lower()).split()) in NOISE_WORDS
+
+
+def judge_words(since: float) -> bool:
+    """After a follow-up turn ends: True if sir said something. Noise is cancelled.
+    No transcript in time = leave Fono's reply alone but don't chain another window."""
+    deadline = time.monotonic() + STT_WAIT_S
+    while LAST_STT[0] < since:
+        if time.monotonic() > deadline or fsm_state() == "Idle":
+            log("follow-up", "no transcript in time; letting Fono answer")
+            return False
+        time.sleep(0.1)
+    if is_noise(LAST_STT[1]):
+        fono_cancel()
+        log("sleep", f"only noise (\"{LAST_STT[1]}\"), back to sleep")
+        return False
+    log("follow-up", "heard you")
+    return True
 
 
 # Short replies that end the conversation ("that's all", "thanks Alfred", "goodnight").
@@ -258,6 +311,14 @@ SLEEP_ASK = re.compile(r"\bgo (back )?to (sleep|bed)\b|^(alfred )?sleep\b|\bslee
 WAKE_ASK = re.compile(r"\bwake ?(up|y)\b|\brise and shine\b|\bget up\b", re.I)
 
 
+def mentions_alfred(text: str) -> bool:
+    """Loose on purpose (Whisper writes "Alfread", "Al Fred", "Elfred"): a clip that might hold
+    the name must never be saved as a wake-word negative."""
+    words = re.findall(r"[a-z]+", text.lower())
+    return any(difflib.SequenceMatcher(None, w, "alfred").ratio() >= 0.7
+               for w in words + [a + b for a, b in zip(words, words[1:])])
+
+
 def asks_sleep(text: str) -> bool:
     words = re.sub(r"[^\w\s']", " ", text).split()
     return 0 < len(words) <= 8 and bool(SLEEP_ASK.search(" ".join(words)))
@@ -275,7 +336,7 @@ def set_muted(on: bool) -> bool:
     MUTE_FILE.touch() if on else MUTE_FILE.unlink(missing_ok=True)
     STATUS["muted"] = on
     if on:
-        subprocess.run(["fono", "cancel"], capture_output=True, timeout=5)
+        fono_cancel(timeout=5)
         STATUS["listening"] = False
     else:
         set_asleep(False)  # the button wakes him fully, voice deep sleep included
@@ -337,7 +398,7 @@ def guard_wake(pre_wake: bytes) -> bool:
     deadline = time.monotonic() + WAKE_MAX_S
     while fsm_state() == "AssistantRecording":
         if time.monotonic() > deadline:
-            subprocess.run(["fono", "cancel"], capture_output=True)
+            fono_cancel()
             log("false-wake", f"nobody spoke for {WAKE_MAX_S:.0f}s, back to sleep")
             save_negative(pre_wake)
             return True
@@ -351,7 +412,8 @@ def on_wake() -> None:
     (Awake wakes are not second-guessed: Whisper missed sir's own "Alfred" most of the time,
     and with "Alfred" as a hint it invented the name from silence.)"""
     if STATUS["asleep"]:
-        subprocess.run(["fono", "cancel"], capture_output=True)
+        fono_cancel()
+        fired_on = RING.snapshot()  # the audio that set off the wake model
         time.sleep(WAKE_LISTEN_S)  # "Alfred, wake up" is said in one breath; the ring keeps it
         pcm = RING.snapshot(ASLEEP_HEAR_S)
         text = transcribe(pcm) or ""
@@ -363,12 +425,16 @@ def on_wake() -> None:
             FOLLOW_UP.set()
         else:
             log("asleep", f"stayed asleep (heard \"{text[:50]}\"); say \"Alfred, wake up\"")
+            # Several words and no "Alfred": a video or the room fired the model. Keep it for
+            # retraining. Short or empty transcripts don't count: Whisper hears sir's "Alfred" as "Oh".
+            if len(text.split()) >= 3 and not mentions_alfred(text):
+                save_negative(fired_on)
 
 
 def go_to_sleep(said: str) -> None:
     """Straight from the transcript, so it works even when the brain fails to reply."""
     set_asleep(True)
-    subprocess.run(["fono", "cancel"], capture_output=True)
+    fono_cancel()
     log("sleep", f"you said \"{said}\": deep sleep until \"Alfred, wake up\"")
     subprocess.run(["fono", "speak", "stream"], input="Very good, sir. Goodnight. Say \"Alfred, wake up\" when you need me.",
                    text=True, capture_output=True, timeout=30)
@@ -435,7 +501,7 @@ def watch_state() -> None:
         elif thinking_since is None:
             thinking_since = time.monotonic()
         elif time.monotonic() - thinking_since > THINK_MAX_S:
-            subprocess.run(["fono", "cancel"], capture_output=True)
+            fono_cancel()
             log("error", f"a reply was stuck thinking for {THINK_MAX_S:.0f}s; cancelled it")
             thinking_since = None
         time.sleep(POLL_S)
@@ -443,10 +509,12 @@ def watch_state() -> None:
 
 def tail_fono_log() -> None:
     """Wake scores and turn timings from the daemon's journal (wake debug logging is on)."""
-    global LAST_FIRE
+    global LAST_FIRE, LAST_STT
     proc = subprocess.Popen(["journalctl", "--user", "-u", "app-fono@autostart", "-f", "-n", "0", "-o", "cat"],
                             stdout=subprocess.PIPE, text=True)
     for line in proc.stdout:
+        if m := re.search(r'STT: "(.*)" stt_ms', line):
+            LAST_STT = (time.monotonic(), m.group(1))
         if m := re.search(r"wake: fired .*score=([\d.]+)", line):
             STATUS["score"] = float(m.group(1))
             log("wake", f"heard \"Alfred\" (confidence {float(m.group(1)):.0%})")
@@ -459,7 +527,7 @@ def tail_fono_log() -> None:
             STATUS["score"] = float(m.group(1))
         elif "THINKING → SYNTHESISING" in line:
             STATUS["phase"] = "synthesising"  # words are coming, voice not started yet
-        elif re.search(r"assistant: .* [1-9]\d* chars in .* 0 chars out", line):
+        elif re.search(r"assistant: .* [1-9]\d* chars in .* 0 chars out", line) and time.monotonic() - LAST_CANCEL > 10:
             # The brain answered a real question with nothing: never leave sir hanging in silence.
             log("error", "the brain returned an empty reply; asked sir to repeat")
             threading.Thread(target=subprocess.run, daemon=True, kwargs={
@@ -609,29 +677,35 @@ def main() -> None:
 
 
 def self_test() -> None:
-    def frames(level, secs):
-        return [level] * int(secs * RATE / FRAME)
+    def frames(prob, secs):
+        return [prob] * int(secs * RATE / VAD_CHUNK)
 
-    def run(levels):
+    def run(probs):
         d = TurnDetector()
-        for lv in levels:
-            r = d.feed(lv)
+        for p in probs:
+            r = d.feed(p)
             if r:
-                return r, round(d.frames * FRAME / RATE, 2)
+                return r, round(d.frames * VAD_CHUNK / RATE, 2)
         return None, None
 
     # quiet room, nobody talks -> gives up after WAIT_SPEECH_S
-    assert run(frames(50, 10)) == ("no_speech", WAIT_SPEECH_S), run(frames(50, 10))
+    r = run(frames(0.02, 10))
+    assert r[0] == "no_speech" and abs(r[1] - WAIT_SPEECH_S) < 0.05, r
     # talks 2 s, then pauses -> turn ends 1 s into the pause
-    r = run(frames(50, 0.5) + frames(3000, 2) + frames(50, 3))
+    r = run(frames(0.02, 0.5) + frames(0.95, 2) + frames(0.02, 3))
     assert r[0] == "done" and 3.4 <= r[1] <= 3.6, r
     # a short pause inside a sentence doesn't end the turn
-    r = run(frames(50, 0.5) + frames(3000, 1) + frames(60, 0.6) + frames(3000, 1) + frames(50, 2))
+    r = run(frames(0.02, 0.5) + frames(0.95, 1) + frames(0.1, 0.6) + frames(0.95, 1) + frames(0.02, 2))
     assert r[0] == "done" and r[1] > 3.0, r
-    # a single click (shorter than SPEECH_CONFIRM) is not speech
-    assert run(frames(50, 0.5) + frames(5000, 0.1) + frames(50, 8))[0] == "no_speech"
+    # a single blip (shorter than SPEECH_CONFIRM) is not speech
+    assert run(frames(0.02, 0.5) + frames(0.99, 0.1) + frames(0.02, 8))[0] == "no_speech"
     # never-ending talk is capped
-    assert run(frames(50, 0.5) + frames(3000, 40))[0] == "done"
+    assert run(frames(0.02, 0.5) + frames(0.95, 40))[0] == "done"
+    # the real model: silence and a loud steady tone are not speech
+    VAD.reset()
+    assert VAD(b"\0\0" * VAD_CHUNK) < 0.1
+    tone = array.array("h", (int(12000 * math.sin(i * 0.3)) for i in range(VAD_CHUNK))).tobytes()
+    assert max(VAD(tone) for _ in range(10)) < SPEECH_PROB
     # going back to sleep: short dismissals yes, real requests no
     for s in ["That's all, Alfred.", "no thanks", "Thank you so much.", "Goodnight Alfred",
               "go to sleep", "nothing else, sir", "Okay, thanks.", "never mind"]:
@@ -639,6 +713,10 @@ def self_test() -> None:
     for s in ["thank you, now open firefox", "no, open the other folder", "Yo Alfred.", "",
               "what's the weather", "okay start Claude on the alfred project and fix the wake loop"]:
         assert not dismissed(s), s
+    for s in [".", "", "you", "Thank you.", " Uh...", "Thanks for watching!"]:
+        assert is_noise(s), s
+    for s in ["yeah", "No.", "It's fine, open Instagram if you have", "Exactly.", "play it louder"]:
+        assert not is_noise(s), s
     assert wav_bytes(b"\0\0" * 16)[:4] == b"RIFF"
     # deep sleep: asked to sleep vs. ordinary requests; and what wakes him
     for s in ["Go to sleep.", "Goodnight Alfred", "good night sir", "Alfred, go to sleep now", "Stop listening.",
@@ -651,6 +729,11 @@ def self_test() -> None:
         assert WAKE_ASK.search(s), s
     for s in [" Thank you.", "It's the best city in the world.", "Alfred, open Brave", "I woke up late"]:
         assert not WAKE_ASK.search(s), s
+    # wake-word negatives: anything that may hold the name is never saved
+    for s in ["Alfred, play music", "hey alfread", "Al Fred, wake up", "Elfred?", "ALFRED."]:
+        assert mentions_alfred(s), s
+    for s in ["Do you have any recent viewers?", "I'm going to go to Biomax.", "They have Spotify and message.", ""]:
+        assert not mentions_alfred(s), s
     print("self-test ok")
 
 

@@ -3,7 +3,7 @@ Description=Alfred follow-up listener (keeps the conversation going after a repl
 After=pipewire.service
 
 [Service]
-ExecStart=/usr/bin/python3 -u %h/Projects/voice-agent/alfred/followup/alfred_followup.py
+ExecStart=%h/.venvs/alfred/bin/python -u %h/Projects/voice-agent/alfred/followup/alfred_followup.py
 Restart=always
 RestartSec=3
 
