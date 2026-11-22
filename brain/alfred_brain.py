@@ -42,6 +42,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -70,6 +71,7 @@ ACTIVITY_DIR = DATA / "activity"
 PLANS_DIR = DATA / "plans"
 OFFER_FILE = STATE / "offer.json"          # Alfred's own open question to sir
 PENDING_FILE = STATE / "pending.json"      # requests no model could answer
+NOTES_FILE = Path.home() / ".local/share/linux-hands/notes.md"   # Linux Hands' notes tool writes it
 COMPANION_FILE = STATE / "companion.json"  # when Alfred last checked in / was declined
 LOG_FILE = DATA / "brain.log"
 MAX_STEPS = 6            # tool steps per request, after Fono's own first one
@@ -477,8 +479,28 @@ def digest_line(d: dict) -> str:
 
 # ───────────────────────── context for every turn ─────────────────────────
 
+def recent_notes(limit: int = 2000) -> str:
+    """The newest whole lines of Linux Hands' notes.md, at most `limit` characters.
+    shortcut: every note goes into every prompt; switch to searching them once notes.md outgrows this."""
+    try:
+        lines = NOTES_FILE.read_text().splitlines()
+    except OSError:
+        return ""
+    keep, size = [], 0
+    for line in reversed(lines):
+        if size + len(line) > limit:
+            break
+        keep.insert(0, line)
+        size += len(line) + 1
+    return "\n".join(keep)
+
+
 def context_note() -> str:
     parts = [f"Current local time: {datetime.now():%A %d %B, %I:%M %p}."]
+    if notes := recent_notes():
+        parts.append("What you have noted about sir (newest last). Use it when it fits; never recite it:\n" + notes)
+    parts.append("When sir tells you something lasting about himself (people in his life, dates, likes, plans, how "
+                 "he wants things done), save it in one short line with the notes tool (remember), then reply as usual.")
     if line := digest_line(digest()):
         parts.append(line + " Bring it up only when it helps (a late hour, a long stretch, a question about his day).")
     offer = read_json(OFFER_FILE, {})
@@ -1038,6 +1060,14 @@ def main() -> None:
 # ───────────────────────── self-test ─────────────────────────
 
 def self_test() -> None:
+    global NOTES_FILE
+    real, tmp = NOTES_FILE, Path(tempfile.mkdtemp()) / "notes.md"
+    NOTES_FILE = tmp
+    assert recent_notes() == ""                                   # no notes yet
+    tmp.write_text("- old " + "x" * 30 + "\n- 2026-11-22 18:00 — his sister is Priya\n")
+    assert recent_notes(40) == "- 2026-11-22 18:00 — his sister is Priya"   # whole newest lines only
+    assert "his sister is Priya" in context_note()
+    NOTES_FILE = real
     classes = ["brave-browser", "com.microsoft.vscode", "spotify", "kitty"]
     fr = lambda t: fast_route(t, classes)
     assert fr("Close Brave.") == ("window", {"action": "close", "app": "brave"})

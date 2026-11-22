@@ -130,6 +130,11 @@ CASES = [
     ("think-compare", "compare the ThinkPad X1 Carbon and the MacBook Air for coding on Linux", "think", {"question": "thinkpad"}),
     ("think-plan", "plan my study week, I have three exams next Monday", "think", {"question": "exam"}),
     ("think-ask", "Alfred, think about this: should I learn Rust or Go first", "think", {"question": "rust"}),
+    # memory: lasting facts get saved, passing remarks don't
+    ("mem-save-person", "By the way, my sister's name is Priya.", "notes", {"action": "remember", "text": "priya"}),
+    ("mem-save-pref", "I take my coffee black, no sugar.", "notes", {"action": "remember", "text": "black"}),
+    ("mem-save-date", "My exams start on the 3rd of December.", "notes", {"action": "remember", "text": "december"}),
+    ("mem-not-mood", "Ugh, I'm so tired today.", None, {}),
 ]
 
 
