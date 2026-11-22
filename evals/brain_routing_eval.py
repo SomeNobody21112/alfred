@@ -20,6 +20,17 @@ sys.path.insert(0, str(HERE.parent / "brain"))
 import alfred_brain as brain  # noqa: E402
 from routing_eval import CASES, CFG, hands_tools, judge  # noqa: E402
 
+# The brain's own tools (Linux Hands doesn't have them), so only this eval has their cases.
+CASES = CASES + [
+    ("watch-wa", "Let me know when Priya replies on WhatsApp", "watch", {"action": "add", "source": "whatsapp", "what": "priya"}),
+    ("watch-mail", "Tell me when the email from Infosys about my interview comes", "watch",
+     {"action": "add", "source": ["gmail", "mail"], "what": "infosys"}),
+    ("watch-news", "keep an eye out for news about the GTA 6 trailer", "watch", {"action": "add", "source": "news", "what": "gta"}),
+    ("watch-call", "call me when Rahul messages me on Instagram", "watch", {"action": "add", "source": "instagram", "call": True}),
+    ("watch-list", "what are you keeping an eye out for?", "watch", {"action": "list"}),
+    ("watch-cancel", "stop watching for the GTA news", "watch", {"action": "cancel", "what": "gta"}),
+]
+
 
 def route(prompt, tools, said, classes):
     if fast := brain.fast_route(said, classes):
@@ -35,7 +46,7 @@ def route(prompt, tools, said, classes):
 
 def main(only):
     prompt = tomllib.loads(CFG.read_text())["assistant"]["prompt_main"]
-    tools = hands_tools()
+    tools = hands_tools() + brain.BRAIN_TOOLS
     classes = brain.open_window_classes()
     cases = [c for c in CASES if not only or any(c[0].startswith(o) for o in only)]
     failed = []

@@ -60,7 +60,22 @@ async function typeInto(text, send) {
   return { typed: true, sent: !current().includes(probe) };
 }
 
+// Brave's Memory Saver puts background tabs to sleep, and a sleeping tab can't run scripts
+// ("Cannot access contents of the page"): reload it and give the chat list time to draw.
+// Kept under 12 s so the host's 15 s reply limit still holds.
+async function wake(tabId) {
+  const loaded = new Promise((done) => {
+    const on = (id, info) => { if (id === tabId && info.status === "complete") { chrome.tabs.onUpdated.removeListener(on); done(); } };
+    chrome.tabs.onUpdated.addListener(on);
+    setTimeout(() => { chrome.tabs.onUpdated.removeListener(on); done(); }, 9000);
+  });
+  await chrome.tabs.reload(tabId);
+  await loaded;
+  await new Promise((r) => setTimeout(r, 3000));
+}
+
 async function run(tabId, func, args = []) {
+  if ((await chrome.tabs.get(tabId)).discarded) await wake(tabId);
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
   return r.result;
 }
