@@ -1,12 +1,21 @@
 // Answers linux-hands through the native host (host/alfred_browser_host.py):
 // each request is {id, op, ...}; each reply is {id, ...result} or {id, error}.
 
+// Off limits to Alfred: private and Tor windows (incognito) and Instagram. Never listed, read,
+// typed in, switched to or closed. Brave only shows this extension private tabs if
+// "Allow in Private" is on; this holds either way.
+const offLimits = (t) => t.incognito || /^https?:\/\/([^/]*\.)?instagram\.com(\/|$)/i.test(t.url || t.pendingUrl || "");
+
+async function allowed(id) {
+  if (offLimits(await chrome.tabs.get(id))) throw new Error("that tab is private, sir's orders");
+}
+
 // tabId -> Map(frameId -> {cam, mic}), reported by media-main.js.
 // shortcut: kept in memory only; the open native port keeps this worker alive.
 const media = new Map();
 
 chrome.runtime.onMessage.addListener((m, sender) => {
-  if (!m.media || !sender.tab) return;
+  if (!m.media || !sender.tab || offLimits(sender.tab)) return;
   const frames = media.get(sender.tab.id) || new Map();
   frames.set(sender.frameId, m.media);
   media.set(sender.tab.id, frames);
@@ -76,6 +85,7 @@ async function wake(tabId) {
 
 async function run(tabId, func, args = []) {
   if ((await chrome.tabs.get(tabId)).discarded) await wake(tabId);
+  await allowed(tabId); // again right before injecting: the tab may have moved to Instagram meanwhile
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
   return r.result;
 }
@@ -84,7 +94,7 @@ async function handle(r) {
   switch (r.op) {
     case "tabs": {
       const win = await chrome.windows.getLastFocused().catch(() => null);
-      const tabs = await chrome.tabs.query({});
+      const tabs = (await chrome.tabs.query({})).filter((t) => !offLimits(t));
       return {
         tabs: tabs.map((t) => ({
           id: t.id, index: t.index, window: t.windowId,
@@ -93,6 +103,9 @@ async function handle(r) {
         })),
       };
     }
+  }
+  await allowed(r.tab);
+  switch (r.op) {
     case "close": await chrome.tabs.remove(r.tab); return { ok: true };
     case "focus": await focus(r.tab); return { ok: true };
     case "read": return run(r.tab, readPage);

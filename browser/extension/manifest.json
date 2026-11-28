@@ -10,6 +10,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["*://*.instagram.com/*"],
       "js": ["media-main.js"],
       "world": "MAIN",
       "run_at": "document_start",
@@ -17,6 +18,7 @@
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["*://*.instagram.com/*"],
       "js": ["media-relay.js"],
       "run_at": "document_start",
       "all_frames": true

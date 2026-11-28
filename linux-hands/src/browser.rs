@@ -76,9 +76,20 @@ pub async fn call(req: &Value) -> Result<Value> {
     Ok(v)
 }
 
+/// Instagram is off limits (sir's orders). The extension hides it, and private windows, too;
+/// this also holds while an older copy of the extension is still loaded.
+fn off_limits(url: &str) -> bool {
+    let host = url.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#', ':']).next().unwrap_or(""));
+    let host = host.to_ascii_lowercase();
+    host == "instagram.com" || host.ends_with(".instagram.com")
+}
+
+/// Every tab Alfred may see. All actions pick their tab from this list.
 pub async fn tabs() -> Result<Vec<Tab>> {
     let v = call(&serde_json::json!({"op": "tabs"})).await?;
-    Ok(serde_json::from_value(v["tabs"].clone())?)
+    let mut tabs: Vec<Tab> = serde_json::from_value(v["tabs"].clone())?;
+    tabs.retain(|t| !off_limits(&t.url));
+    Ok(tabs)
 }
 
 /// Tabs of the focused window in strip order (all windows if none is focused).
@@ -281,5 +292,16 @@ mod tests {
             "{d}"
         );
         assert!(d.ends_with("Plus 1 in other windows."), "{d}");
+    }
+
+    #[test]
+    fn instagram_is_off_limits() {
+        for u in ["https://www.instagram.com/direct/inbox/", "https://instagram.com", "HTTPS://Help.Instagram.com:443/x"] {
+            assert!(off_limits(u), "{u}");
+        }
+        for u in ["https://web.whatsapp.com/", "https://notinstagram.com/", "https://instagram.com.evil.io/",
+                  "https://www.google.com/search?q=instagram.com", ""] {
+            assert!(!off_limits(u), "{u}");
+        }
     }
 }

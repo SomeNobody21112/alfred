@@ -71,8 +71,8 @@ VAD_CHUNK = 512             # Silero VAD's fixed chunk: 32 ms at 16 kHz
 SPEECH_PROB, QUIET_PROB = 0.5, 0.35   # Silero speech probability: start / end of speech
 SPEECH_CONFIRM = 8          # 256 ms of speech chunks = speech started
 WAKE_MAX_S = 15.0           # a wake recording still open this long = false wake
-DUCK_TO = 20                # other apps' volume (%) while Alfred listens or talks
-DUCK_HOLD_S = 1.5           # Idle this long before restoring (bridges reply -> follow-up window)
+DUCK_TO = 20                # other apps' volume (%) while Alfred listens (speakers only)
+DUCK_HOLD_S = 1.5           # not listening this long before restoring (bridges short gaps)
 THINK_MAX_S = 90.0          # a reply still "thinking" this long is stuck (multi-step tasks run ~30 s)
 PRE_WAKE_S = 3.0            # audio kept from before a wake, saved if it was false
 STT_WAIT_S = 6.0            # how long to wait for Fono's transcript of a follow-up turn
@@ -301,9 +301,18 @@ DISMISS = re.compile(
     re.I)
 
 
+# Clear closings anywhere in a short reply: sir rarely says them alone ("yeah that'll be all for now
+# Alfred, thank you bye" kept him listening). Not "it's fine"/"okay": those often lead into a request.
+CLOSING = re.compile(
+    r"\b(that ?('?s|is|will be|'?ll be) (all|it|everything)|nothing else|i'?m (good|done)|we'?re done|"
+    r"no thanks?|(good ?)?bye|good ?night|see you|dismissed|stop listening)\b", re.I)
+
+
 def dismissed(text: str) -> bool:
     words = re.sub(r"[^\w\s']", " ", text).split()
-    return 0 < len(words) <= 7 and bool(DISMISS.match(" ".join(words)))
+    if not 0 < len(words) <= 12:
+        return False
+    return (len(words) <= 7 and bool(DISMISS.match(" ".join(words)))) or bool(CLOSING.search(" ".join(words)))
 
 
 SLEEP_ASK = re.compile(r"\bgo (back )?to (sleep|bed)\b|^(alfred )?sleep\b|\bsleep (now|mode)\b|\bgood ?night\b|"
@@ -449,15 +458,30 @@ def wp_remember(on: bool) -> None:
     subprocess.run(["wpctl", "settings", "node.stream.restore-props", "true" if on else "false"], capture_output=True)
 
 
+def pactl_list(what: str):
+    """`pactl list <what>` as JSON, or None when pactl failed."""
+    try:
+        return json.loads(subprocess.run(["pactl", "-f", "json", "list", what],
+                                         capture_output=True, text=True, timeout=3).stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def stream_volume(st: dict) -> int:
+    return min(int(str(v["value_percent"]).rstrip("%")) for v in st["volume"].values())
+
+
 def duck(on: bool) -> None:
-    """Turn other apps' audio (Spotify, Brave...) down while Alfred is awake, back up after.
-    Per-stream, so Alfred's own voice stays at full volume; streams that start later are left alone."""
+    """Turn other apps' audio (Spotify, Brave...) down while Alfred listens, back up after.
+    Per-stream, so Alfred's own voice stays at full volume; streams that start later are left alone.
+    Never headphones: the laptop mic can't hear them, so a dip there only made sir chase the volume."""
     if on and not DUCKED:
-        try:
-            streams = json.loads(subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"],
-                                                capture_output=True, text=True, timeout=3).stdout or "[]")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+        streams, sinks = pactl_list("sink-inputs"), pactl_list("sinks")
+        if streams is None or sinks is None:
             return
+        # Bluetooth headset (icon "audio-headset-bluetooth") or the jack's "[Out] Headphones" port.
+        in_ears = {s["index"] for s in sinks if re.search(
+            r"head(set|phone)", f'{s.get("active_port")} {s.get("properties", {}).get("device.icon_name")}', re.I)}
         for st in streams:
             p = st.get("properties", {})
             name = p.get("application.name")
@@ -465,17 +489,22 @@ def duck(on: bool) -> None:
             # WirePlumber remember 20% for every later reply.
             if not name or name in ("fono", "pw-play") or p.get("application.process.binary") in ("fono", "pw-play"):
                 continue  # echo-cancel plumbing, Alfred's own voice, his sign-off clips
-            vol = min(int(str(v["value_percent"]).rstrip("%")) for v in st["volume"].values())
+            if st.get("sink") in in_ears:
+                continue
+            vol = stream_volume(st)
             if vol > DUCK_TO:
                 if not DUCKED:
                     wp_remember(False)
                 DUCKED[st["index"]] = vol
                 subprocess.run(["pactl", "set-sink-input-volume", str(st["index"]), f"{DUCK_TO}%"], capture_output=True)
-    elif not on:
-        for idx, vol in DUCKED.items():  # a stream that ended meanwhile just fails quietly
-            subprocess.run(["pactl", "set-sink-input-volume", str(idx), f"{vol}%"], capture_output=True)
-        if DUCKED:
-            wp_remember(True)
+    elif not on and DUCKED:
+        streams = pactl_list("sink-inputs")
+        now = None if streams is None else {st["index"]: stream_volume(st) for st in streams}
+        for idx, vol in DUCKED.items():
+            # Ended meanwhile, or sir set its volume himself while it was down: leave it as it is.
+            if now is None or now.get(idx) == DUCK_TO:
+                subprocess.run(["pactl", "set-sink-input-volume", str(idx), f"{vol}%"], capture_output=True)
+        wp_remember(True)
         DUCKED.clear()
 
 
@@ -489,7 +518,9 @@ def watch_state() -> None:
             time.sleep(POLL_S)
             continue
         state = fsm_state()
-        if state not in ("Idle", "") and not STATUS["asleep"]:
+        # Only while he listens: music can't hurt him thinking or talking, and a dip through a
+        # 30-90 s reply had sir turning the volume up, then down again when it came back.
+        if state == "AssistantRecording" and not STATUS["asleep"]:
             idle_since = None
             duck(True)
         elif idle_since is None:
@@ -708,10 +739,14 @@ def self_test() -> None:
     assert max(VAD(tone) for _ in range(10)) < SPEECH_PROB
     # going back to sleep: short dismissals yes, real requests no
     for s in ["That's all, Alfred.", "no thanks", "Thank you so much.", "Goodnight Alfred",
-              "go to sleep", "nothing else, sir", "Okay, thanks.", "never mind"]:
+              "go to sleep", "nothing else, sir", "Okay, thanks.", "never mind",
+              # real ones the old whole-sentence rule missed
+              "yeah that'll be all for now Alfred, thank you bye", "nothing else also thank you bye",
+              "It's fine, Alfred, thank you, bye-bye", "That will be all.", "that is all Alfred"]:
         assert dismissed(s), s
     for s in ["thank you, now open firefox", "no, open the other folder", "Yo Alfred.", "",
-              "what's the weather", "okay start Claude on the alfred project and fix the wake loop"]:
+              "what's the weather", "okay start Claude on the alfred project and fix the wake loop",
+              "It's fine, open Instagram", "is that all the tabs I have open", "is it fine to leave it on"]:
         assert not dismissed(s), s
     for s in [".", "", "you", "Thank you.", " Uh...", "Thanks for watching!"]:
         assert is_noise(s), s
