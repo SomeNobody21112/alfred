@@ -46,6 +46,15 @@ Everything is free and open source, and runs locally by default.
 6. Calls and messages to your phone: fill `~/.config/alfred/notify.env` (CallMeBot,
    free; the file explains each step). `TELEGRAM_USER` alone gives calls and messages;
    CallMeBot's WhatsApp bot is full for now, so "WhatsApp me" goes to Telegram.
+7. Gmail and Calendar ([workspace-mcp](https://github.com/taylorwilsdon/google_workspace_mcp),
+   MIT; reads mail, writes drafts, never sends): in Google Cloud Console make a project,
+   enable the Gmail and Google Calendar APIs, set up the OAuth consent screen (External,
+   add yourself as a test user), then create an OAuth client of type **Desktop app**.
+   Put its ID and secret and your address in `~/.config/alfred/google.env` (copy
+   `google.env.example` next to it, mode 600), then
+   `ln -s $PWD/google/workspace-mcp.service ~/.config/systemd/user/ && systemctl --user enable --now workspace-mcp`
+   and add `[[assistant.tools.mcp]]` `name = "Google"` `url = "http://127.0.0.1:7344/mcp"`
+   to Fono's config. The first Gmail question gives a sign-in link; open it once.
 
 ## Evals
 

@@ -1,0 +1,19 @@
+[Unit]
+Description=Gmail + Google Calendar for Alfred (taylorwilsdon/workspace-mcp, single user; drafts mail, never sends)
+After=graphical-session.target
+# Stays off until sir has made the OAuth client (README, "Gmail and Calendar").
+ConditionPathExists=%h/.config/alfred/google.env
+
+[Service]
+EnvironmentFile=%h/.config/alfred/google.env
+Environment=WORKSPACE_MCP_HOST=127.0.0.1
+Environment=WORKSPACE_MCP_PORT=7344
+Environment=GOOGLE_OAUTH_REDIRECT_URI=http://localhost:7344/oauth2callback
+Environment=OAUTHLIB_INSECURE_TRANSPORT=1
+# gmail:readonly+drafts grants exactly read and draft: no sending, no labels or deleting.
+ExecStart=/usr/bin/uvx workspace-mcp==2.7.1 --single-user --transport streamable-http --tool-tier core --permissions gmail:readonly+drafts calendar:full
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
