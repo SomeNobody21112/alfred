@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -201,10 +201,12 @@ mod tests {
             tg.query().unwrap().contains("user=%40sir") && tg.query().unwrap().contains("text=Hi")
         );
         let none = parse_env("WHATSAPP_PHONE=+91\n");
-        assert!(request(&none, PhoneOp::Whatsapp, "x")
-            .unwrap_err()
-            .to_string()
-            .contains("WhatsApp keys"));
+        assert!(
+            request(&none, PhoneOp::Whatsapp, "x")
+                .unwrap_err()
+                .to_string()
+                .contains("WhatsApp keys")
+        );
         assert!(request(&none, PhoneOp::Call, "x").is_err());
         assert_eq!(PhoneOp::parse(PhoneOp::Call.as_str()), Some(PhoneOp::Call));
     }
@@ -212,15 +214,19 @@ mod tests {
     #[test]
     fn refusals_are_errors_and_success_is_not() {
         assert!(refused("<p>Message queued. You will receive it in a few seconds.</p>").is_none());
-        assert!(refused("<b>APIKey is invalid.</b> Please check")
-            .unwrap()
-            .starts_with("APIKey is invalid"));
+        assert!(
+            refused("<b>APIKey is invalid.</b> Please check")
+                .unwrap()
+                .starts_with("APIKey is invalid")
+        );
         assert!(refused("You need to authorize CallMeBot ... not authorized").is_some());
         // a real call reply: the reason comes after a long preamble
         let call = "<p>Checking Authorization for @x...</p> Autorization OK User:@x Starting Telegram Audio Call. \
                     Script ended before Timeout. Error: Someone reported CallMeBot as spammer. Please, add @CallMeBot_API";
-        assert!(refused(call)
-            .unwrap()
-            .starts_with("Error: Someone reported CallMeBot as spammer"));
+        assert!(
+            refused(call)
+                .unwrap()
+                .starts_with("Error: Someone reported CallMeBot as spammer")
+        );
     }
 }
