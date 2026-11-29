@@ -172,6 +172,7 @@ async fn lists_every_tool_with_a_schema() {
             "browser",
             "clipboard",
             "find_files",
+            "keyboard",
             "lookup",
             "media",
             "news",
@@ -324,6 +325,48 @@ async fn reopen_tab_presses_keys_only_in_brave() {
         calls.last().unwrap(),
         "wtype -M ctrl -M shift -k t -m shift -m ctrl"
     );
+}
+
+#[tokio::test]
+async fn keyboard_types_but_never_into_a_terminal() {
+    let s = start().await;
+    s.fake.respond(
+        "hyprctl activewindow -j",
+        Output::ok(r#"{"class":"kitty"}"#),
+    );
+    let mut c = Session::open(&s.url).await;
+    let (text, err) = c
+        .tool("keyboard", json!({"text":"rm -rf ~","keys":"enter"}))
+        .await;
+    assert!(err && text.contains("terminals"), "{text}");
+    assert!(
+        !s.fake.calls().iter().any(|l| l.starts_with("wtype")),
+        "{:?}",
+        s.fake.calls()
+    );
+    s.fake
+        .respond("hyprctl activewindow -j", Output::ok(r#"{"class":"code"}"#));
+    s.fake.respond("wtype", Output::ok(""));
+    // Text plus Enter asks first; Deny means nothing is typed.
+    s.fake.respond("notify-send", Output::ok("deny\n"));
+    let before = s.fake.calls().len();
+    let (text, err) = c
+        .tool("keyboard", json!({"text":"on my way","keys":"enter"}))
+        .await;
+    assert!(err && text.contains("Deny"), "{text}");
+    assert!(
+        !s.fake.calls()[before..]
+            .iter()
+            .any(|l| l.starts_with("wtype"))
+    );
+    let (text, err) = c
+        .tool("keyboard", json!({"text":"hello\nworld","keys":"ctrl+s"}))
+        .await;
+    assert!(!err && text == "Typed it and pressed ctrl+s.", "{text}");
+    let calls = s.fake.calls();
+    let n = calls.len();
+    assert_eq!(calls[n - 2], "wtype -- hello world");
+    assert_eq!(calls[n - 1], "wtype -M ctrl -k s -m ctrl");
 }
 
 #[tokio::test]

@@ -440,6 +440,65 @@ def on_wake() -> None:
                 save_negative(fired_on)
 
 
+# ───── voice lock, shadow mode: measures, blocks nothing yet ─────
+# Calibration (enroll_voice.py, 2026-11-29) found no safe gap: sir's own short clips scored as
+# low as 0.48 while saved false wakes spread 0.30-0.94. So every wake-word wake is scored and
+# logged with what was said after it; a threshold comes from those real rows, or never.
+VOICEPRINT = Path.home() / ".local/share/alfred/voiceprint.json"
+SPK_MODEL = Path.home() / ".local/share/alfred/models/wespeaker_en_voxceleb_CAM++.onnx"
+VOICE_LOG = Path.home() / ".local/share/alfred/voice-lock.jsonl"
+
+
+def voice_score(v, voiceprint) -> float:
+    return float(np.dot(v, voiceprint) / (np.linalg.norm(v) * np.linalg.norm(voiceprint)))
+
+
+class VoiceLock:
+    """Fails open: no model, no voiceprint or any error means no score, never a refusal."""
+
+    def __init__(self, voiceprint: Path = VOICEPRINT, model: Path = SPK_MODEL):
+        self.ex = self.print = None
+        try:
+            import sherpa_onnx  # only in ~/.venvs/alfred; CI and old venvs run without it
+            self.print = np.array(json.loads(voiceprint.read_text())["voiceprint"], dtype=np.float32)
+            self.ex = sherpa_onnx.SpeakerEmbeddingExtractor(
+                sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(model), num_threads=1))
+        except Exception as e:  # noqa: BLE001 - optional feature
+            print(f"voice lock off: {e}", flush=True)
+
+    def score(self, pcm: bytes):
+        if self.ex is None or len(pcm) < RATE * 2:  # under a second: too little voice to judge
+            return None
+        try:
+            s = self.ex.create_stream()
+            s.accept_waveform(RATE, np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768)
+            s.input_finished()
+            return voice_score(np.array(self.ex.compute(s), dtype=np.float32), self.print)
+        except Exception as e:  # noqa: BLE001
+            print(f"voice lock: {e}", flush=True)
+            return None
+
+
+LOCK = None
+
+
+def voice_note(asleep: bool) -> None:
+    global LOCK
+    fired = time.monotonic()
+    time.sleep(1.5)  # "Alfred" and the start of what follows are now in the ring
+    LOCK = LOCK or VoiceLock()
+    score = LOCK.score(RING.snapshot(3.0))
+    if score is None:
+        return
+    while time.monotonic() < fired + 20 and LAST_STT[0] < fired:
+        time.sleep(0.5)
+    said = LAST_STT[1] if LAST_STT[0] >= fired else ""
+    log("voice", f"voice match {score:.2f}")
+    with VOICE_LOG.open("a") as f:
+        f.write(json.dumps({"t": round(time.time()), "score": round(score, 3), "asleep": asleep, "said": said[:120]}) + "\n")
+    VOICE_LOG.chmod(0o600)
+
+
 def go_to_sleep(said: str) -> None:
     """Straight from the transcript, so it works even when the brain fails to reply."""
     set_asleep(True)
@@ -552,6 +611,7 @@ def tail_fono_log() -> None:
             if "-> AssistantPressed" in line:
                 LAST_FIRE = time.monotonic()
                 threading.Thread(target=on_wake, daemon=True).start()
+                threading.Thread(target=voice_note, args=(STATUS["asleep"],), daemon=True).start()
         elif (m := re.search(r'STT: "(.*)" stt_ms', line)) and not STATUS["asleep"] and asks_sleep(m.group(1)):
             threading.Thread(target=go_to_sleep, args=(m.group(1),), daemon=True).start()
         elif m := re.search(r"wake: candidate max_score=([\d.]+)", line):
@@ -769,6 +829,10 @@ def self_test() -> None:
         assert mentions_alfred(s), s
     for s in ["Do you have any recent viewers?", "I'm going to go to Biomax.", "They have Spotify and message.", ""]:
         assert not mentions_alfred(s), s
+    assert abs(voice_score(np.array([1.0, 0.0]), np.array([2.0, 0.0])) - 1.0) < 1e-6
+    assert abs(voice_score(np.array([1.0, 0.0]), np.array([0.0, 3.0]))) < 1e-6
+    off = VoiceLock(Path("/nonexistent/voiceprint.json"), Path("/nonexistent/model.onnx"))
+    assert off.score(b"\x00\x00" * RATE * 3) is None      # no model or voiceprint: fail open
     print("self-test ok")
 
 

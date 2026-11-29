@@ -373,6 +373,97 @@ pub struct BrowserArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KeyboardArgs {
+    /// Text to type into the app in front, exactly as sir said it.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// A key or shortcut to press, e.g. "ctrl+s", "ctrl+z", "enter", "f5",
+    /// "alt+tab", "ctrl+shift+t". Typed text comes first, then this.
+    #[serde(default)]
+    pub keys: Option<String>,
+}
+
+/// Terminals: typed text there runs as a command, past run_command's Allow prompt.
+const TERMINALS: [&str; 9] = [
+    "kitty",
+    "foot",
+    "alacritty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "xterm",
+    "ghostty",
+    "terminator",
+];
+
+/// `wtype` arguments for a shortcut like "ctrl+shift+t": modifiers held, the key
+/// pressed, modifiers released. Only known key names get through.
+pub fn shortcut_args(keys: &str) -> Result<Vec<String>> {
+    let parts: Vec<String> = keys
+        .split(['+', ' '])
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let Some((key, mods)) = parts.split_last() else {
+        bail!("Say which key to press.");
+    };
+    let mut out = Vec::new();
+    for m in mods {
+        let m = match m.as_str() {
+            "ctrl" | "control" | "ctl" => "ctrl",
+            "shift" => "shift",
+            "alt" | "option" => "alt",
+            "super" | "win" | "windows" | "meta" | "logo" | "cmd" => "logo",
+            other => bail!("I don't know the {other} key."),
+        };
+        out.extend(["-M".to_owned(), m.to_owned()]);
+    }
+    let named = match key.as_str() {
+        "enter" | "return" => "Return",
+        "tab" => "Tab",
+        "esc" | "escape" => "Escape",
+        "space" | "spacebar" => "space",
+        "backspace" => "BackSpace",
+        "delete" | "del" => "Delete",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "page_up" => "Page_Up",
+        "pagedown" | "page_down" => "Page_Down",
+        "insert" => "Insert",
+        "printscreen" | "print" => "Print",
+        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => k,
+        k if k
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=12).contains(&n)) =>
+        {
+            return Ok([out, vec!["-k".to_owned(), k.to_uppercase()], release(mods)].concat());
+        }
+        other => bail!("I don't know the {other} key."),
+    };
+    Ok([out, vec!["-k".to_owned(), named.to_owned()], release(mods)].concat())
+}
+
+fn release(mods: &[String]) -> Vec<String> {
+    mods.iter()
+        .rev()
+        .flat_map(|m| {
+            let m = match m.as_str() {
+                "ctrl" | "control" | "ctl" => "ctrl",
+                "shift" => "shift",
+                "alt" | "option" => "alt",
+                _ => "logo",
+            };
+            ["-m".to_owned(), m.to_owned()]
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WhatsappArgs {
     /// Whose chat: a contact or group name as sir said it ("Priya", "family group").
     pub chat: String,
@@ -1677,6 +1768,74 @@ impl Hands {
     }
 
     #[tool(
+        description = "Type text or press a key or shortcut in the app in front of sir, like a keyboard: \"type my email address\", \"press control s\", \"undo that\" (ctrl+z), \"select all\" (ctrl+a), \"refresh\" (f5), \"press enter\". Not into terminals. Not for WhatsApp chats (whatsapp) or browser message boxes (browser type)."
+    )]
+    async fn keyboard(&self, Parameters(a): Parameters<KeyboardArgs>) -> ToolResult {
+        report(self.keyboard_impl(a).await)
+    }
+
+    async fn keyboard_impl(&self, a: KeyboardArgs) -> Result<String> {
+        // A newline would press Enter (send a chat, run a command): typed text stays on one line.
+        let text = a
+            .text
+            .map(|t| t.replace(['\r', '\n'], " "))
+            .filter(|t| !t.trim().is_empty());
+        let keys = a.keys.filter(|k| !k.trim().is_empty());
+        if text.is_none() && keys.is_none() {
+            bail!("Say what to type or which key to press.");
+        }
+        let shortcut = keys.as_deref().map(shortcut_args).transpose()?;
+        let out = self
+            .runner
+            .run("hyprctl", &["activewindow", "-j"], SHORT)
+            .await?;
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+        let class = v["class"].as_str().unwrap_or("").to_lowercase();
+        if class.is_empty() {
+            bail!("No window is in front to type into.");
+        }
+        if TERMINALS.iter().any(|t| class.contains(t)) {
+            bail!(
+                "I don't type into terminals, sir: there it would run as a command. Use run_command for that."
+            );
+        }
+        // Text then Enter sends a chat message or runs a command (VS Code's terminal is class
+        // "code"): the same Allow as every other send.
+        if let (Some(t), Some(args)) = (&text, &shortcut)
+            && args.iter().any(|a| a == "Return")
+        {
+            self.confirm(&format!(
+                "Type and press Enter in {class}: \"{}\"",
+                clip(t, 200)
+            ))
+            .await?;
+        }
+        if let Some(t) = &text {
+            let out = self.runner.run("wtype", &["--", t], SHORT).await?;
+            if !out.success {
+                bail!("Couldn't type it: {}", out.reason());
+            }
+        }
+        if let Some(args) = &shortcut {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = self.runner.run("wtype", &args, SHORT).await?;
+            if !out.success {
+                bail!(
+                    "Couldn't press {}: {}",
+                    keys.as_deref().unwrap_or(""),
+                    out.reason()
+                );
+            }
+        }
+        Ok(match (&text, &keys) {
+            (Some(_), Some(k)) => format!("Typed it and pressed {k}."),
+            (Some(_), None) => "Typed it.".into(),
+            (None, Some(k)) => format!("Pressed {k}."),
+            (None, None) => unreachable!("checked above"),
+        })
+    }
+
+    #[tool(
         description = "WhatsApp on this computer (WhatsApp Web in Brave): open sir's chat with a contact or group by name, put a message in its box (words he dictates, or his clipboard when he says paste), and send it only when he says send (he clicks Allow). \"paste this in my chat with Priya\", \"type on my way to Rahul\", \"open the family group\". To reach sir himself on his phone use phone_me.",
         annotations(
             read_only_hint = false,
@@ -2731,6 +2890,26 @@ fn windows_phrase(ws: &[&hypr::Client]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shortcuts_become_wtype_presses() {
+        let j = |k: &str| super::shortcut_args(k).map(|v| v.join(" "));
+        assert_eq!(
+            j("ctrl+shift+t").unwrap(),
+            "-M ctrl -M shift -k t -m shift -m ctrl"
+        );
+        assert_eq!(j("Control S").unwrap(), "-M ctrl -k s -m ctrl");
+        assert_eq!(j("enter").unwrap(), "-k Return");
+        assert_eq!(j("f5").unwrap(), "-k F5");
+        assert_eq!(j("alt+f4").unwrap(), "-M alt -k F4 -m alt");
+        assert_eq!(j("super + 2").unwrap(), "-M logo -k 2 -m logo");
+        assert!(
+            j("ctrl+hyper+x").is_err()
+                && j("f13").is_err()
+                && j("rm -rf").is_err()
+                && j("").is_err()
+        );
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

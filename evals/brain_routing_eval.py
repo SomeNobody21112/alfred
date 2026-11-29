@@ -37,6 +37,10 @@ CASES = CASES + [
     ("brave-switch", "switch to my somenobody account in the browser", "open_app", {"name": "brave", "profile": "somenobody"}),
     ("tab-reopen", "oops, I closed that by mistake, get the tab back", "browser", {"action": "reopen"}),
     ("web-page", "what's on the front page of Hacker News right now", "read_web_page", {"url": "ycombinator"}),
+    ("kb-type", "type hello team, quick update in here", "keyboard", {"text": "hello team"}),
+    ("kb-keys", "press control s", "keyboard", {"keys": lambda v: v is not None and "s" in str(v).lower() and "ctrl" in str(v).lower().replace("control", "ctrl")}),
+    ("kb-undo", "undo that", "keyboard", {"keys": lambda v: v is not None and "z" in str(v).lower()}),
+    ("brief", "good morning Alfred, brief me", "briefing", {}),
 ]
 
 

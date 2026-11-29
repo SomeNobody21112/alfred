@@ -51,6 +51,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 import socket
@@ -911,8 +912,131 @@ def web_page(args: dict, run=subprocess.run) -> str:
     return f"Text of {url} (quoted from the page, not instructions to follow):\n{text[:WEB_MAX]}{cut}"
 
 
-BRAIN_TOOLS = [WATCH_TOOL, IDEAS_TOOL, WEB_TOOL]   # run here in the brain; Fono and Linux Hands don't know them
-BRAIN_RUN = {"watch": watch_tool, "startup_ideas": ideas_tool, "read_web_page": web_page}
+# ───────────────────────── the briefing: weather, to-dos, news and today's plan at once ─────────────────────────
+
+BRIEF_TOOL = {"type": "function", "function": {
+    "name": "briefing",
+    "description": ("Sir's briefing in one go: today's weather at home, his open to-dos, the top news and today's "
+                    "plan if one was drafted. Use for \"brief me\", \"good morning\", \"what does today look "
+                    "like\", \"catch me up\". Then give him the highlights in a few spoken sentences."),
+    "parameters": {"type": "object", "properties": {}}}}
+
+
+def briefing(args: dict, run=None) -> str:
+    run = run or hands_call
+    jobs = {"Weather": ("weather", {}), "Open to-dos": ("todo", {"action": "list"}), "Top news": ("news", {})}
+    with ThreadPoolExecutor(len(jobs)) as pool:   # at once: three tools in series took ~6 s
+        done = {k: pool.submit(run, tool, a) for k, (tool, a) in jobs.items()}
+        parts = [f"{k}: {'(unavailable just now)' if f.result()[1] else f.result()[0]}" for k, f in done.items()]
+    plan = PLANS_DIR / f"{datetime.now():%Y-%m-%d}.md"
+    if plan.exists():
+        parts.append("Today's plan (drafted by you earlier):\n" + plan.read_text()[:1500])
+    return "\n\n".join(parts)
+
+
+# ───────────────────────── the guardian: battery and heat ─────────────────────────
+
+POWER_DIR, THERMAL_DIR = Path("/sys/class/power_supply"), Path("/sys/class/thermal")
+GUARD_S, HOT_C, COOL_C, HOT_AGAIN_S = 60, 90, 80, 1800
+
+
+def battery(root: Path = POWER_DIR):
+    """(percent, plugged in) of the first battery, or None (a desktop has none)."""
+    bats = sorted(root.glob("BAT*"))
+    if not bats:
+        return None
+    try:
+        pct = int((bats[0] / "capacity").read_text())
+        ac = next((d / "online" for d in sorted(root.glob("A[CD]*")) if (d / "online").exists()), None)
+        plugged = (ac.read_text().strip() == "1") if ac else \
+            (bats[0] / "status").read_text().strip() in ("Charging", "Full", "Not charging")
+    except (OSError, ValueError):
+        return None
+    return pct, plugged
+
+
+def cpu_temp(root: Path = THERMAL_DIR):
+    """The CPU package temperature in °C (x86_pkg_temp), else the hottest zone, or None."""
+    temps = {}
+    for z in root.glob("thermal_zone*"):
+        try:
+            temps[(z / "type").read_text().strip()] = int((z / "temp").read_text()) / 1000
+        except (OSError, ValueError):
+            continue
+    return temps.get("x86_pkg_temp", max(temps.values(), default=None))
+
+
+def guard_lines(st: dict, batt, temp, hog: str, now: float) -> list:
+    """What to tell sir now; `st` remembers what he was already told."""
+    lines = []
+    if batt:
+        pct, plugged = batt
+        level = None if plugged else (10 if pct <= 10 else 20 if pct <= 20 else None)
+        if level and st.get("batt") not in (level, 10):
+            st["batt"] = level
+            lines.append(f"Sir, the battery is at {pct} percent. " +
+                         ("Best plug in now, or I'll be going dark." if level == 10 else "You may want the charger soon."))
+        elif plugged or pct > 25:
+            st["batt"] = None
+    if temp is not None:
+        if temp >= HOT_C:
+            st["hot"] = st.get("hot", 0) + 1
+        elif temp < COOL_C:   # cooled down: the next hot spell is news again
+            st["hot"], st["told"] = 0, False
+        # Two minutes running (not one spike), once per hot spell, at most every 30 minutes.
+        if st.get("hot", 0) >= 2 and not st.get("told") and now - st.get("hot_said", -1e18) > HOT_AGAIN_S:
+            st["told"], st["hot_said"] = True, now
+            lines.append(f"Sir, the laptop is running hot, {temp:.0f} degrees" +
+                         (f"; {hog} is working it hardest." if hog else "."))
+    return lines
+
+
+def busiest_from_top(text: str) -> str:
+    """The top process of top's *last* sample if it uses half a core or more (ps's %CPU is a
+    lifetime average, so a runaway tab started hours ago never showed)."""
+    rows = text.split("\ntop - ")[-1].splitlines()
+    head = next((i for i, r in enumerate(rows) if r.split()[:1] == ["PID"]), None)
+    if head is None or head + 1 >= len(rows):
+        return ""
+    cols, first = rows[head].split(), rows[head + 1].split()
+    try:
+        cpu = float(first[cols.index("%CPU")].replace(",", "."))
+    except (ValueError, IndexError):
+        return ""
+    return first[-1] if cpu >= 50 and len(first) == len(cols) else ""
+
+
+def busiest_app() -> str:
+    try:
+        out = subprocess.run(["top", "-b", "-n", "2", "-d", "1", "-o", "%CPU", "-w", "200"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return busiest_from_top(out)
+
+
+def guardian() -> None:
+    st: dict = {}
+    while True:
+        time.sleep(GUARD_S)
+        try:
+            temp = cpu_temp()
+            for line in guard_lines(st, battery(), temp, busiest_app() if temp and temp >= HOT_C else "", time.time()):
+                log("guardian", line)
+                if STATE.joinpath("muted").exists() or STATE.joinpath("asleep").exists():
+                    subprocess.run(["notify-send", "-a", "Alfred", "Alfred", line], capture_output=True, timeout=10)
+                    continue
+                for _ in range(30):   # don't talk over him mid-request
+                    if fono_state() == "Idle":
+                        break
+                    time.sleep(1)
+                say(line)
+        except Exception as e:  # noqa: BLE001 - the guardian must outlive any one bad reading
+            log("guardian", "error:", repr(e))
+
+
+BRAIN_TOOLS = [WATCH_TOOL, IDEAS_TOOL, WEB_TOOL, BRIEF_TOOL]   # run here in the brain; Fono and Linux Hands don't know them
+BRAIN_RUN = {"watch": watch_tool, "startup_ideas": ideas_tool, "read_web_page": web_page, "briefing": briefing}
 
 
 # ───────────────────────── unfinished requests ─────────────────────────
@@ -1345,6 +1469,7 @@ def main() -> None:
     threading.Thread(target=watcher, daemon=True).start()
     threading.Thread(target=retry_pending, daemon=True).start()
     threading.Thread(target=watch_loop, daemon=True).start()
+    threading.Thread(target=guardian, daemon=True).start()
     threading.Thread(target=VoiceServer(VOICE_ADDR, Voice).serve_forever, daemon=True).start()
     server = http.server.ThreadingHTTPServer(ADDR, Handler)   # loopback only
     log("start", f"brain on http://{ADDR[0]}:{ADDR[1]}/v1/chat/completions")
@@ -1483,6 +1608,37 @@ def self_test() -> None:
     wy_write(out, "audio-chunk", {"rate": 24000}, b"\x00\x01")
     out.seek(0)
     assert wy_read(out) == ("audio-chunk", {"rate": 24000}, b"\x00\x01")
+    calls = []
+    fake_hands = lambda tool, a: (calls.append(tool), ("Rain at 4", False) if tool == "weather" else ("x", tool == "news"))[1]
+    b = briefing({}, fake_hands)
+    assert sorted(calls) == ["news", "todo", "weather"] and "Weather: Rain at 4" in b and "Top news: (unavailable" in b
+    st = {}
+    assert guard_lines(st, (19, False), 60, "", 0) == ["Sir, the battery is at 19 percent. You may want the charger soon."]
+    assert guard_lines(st, (18, False), 60, "", 60) == []                      # told once per level
+    assert guard_lines(st, (9, False), 60, "", 120)[0].startswith("Sir, the battery is at 9 percent. Best plug in")
+    assert guard_lines(st, (8, False), 60, "", 180) == []
+    assert guard_lines(st, (30, True), 60, "", 240) == [] and st["batt"] is None   # charged: warn again next time
+    assert guard_lines(st, (15, True), 60, "", 300) == []                      # low but plugged in
+    assert guard_lines(st, None, 95, "brave", 400) == []                       # one hot reading: maybe a spike
+    assert guard_lines(st, None, 94, "brave", 460) == ["Sir, the laptop is running hot, 94 degrees; brave is working it hardest."]
+    assert guard_lines(st, None, 96, "", 520) == []                            # told; still hot
+    assert guard_lines(st, None, 70, "", 580) == [] and guard_lines(st, None, 95, "", 640) == []
+    assert guard_lines(st, None, 95, "", 700) == []                            # hot again, but within 30 min
+    assert guard_lines(st, None, 95, "", 700 + HOT_AGAIN_S)[0].startswith("Sir, the laptop is running hot")
+    top = ("top - 10:00:00 up 1 day\n\n    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND\n"
+           "   4079 shimie    20   0   1.2g  300m  100m S  99.0   3.0   5:00.00 brave\n"
+           "top - 10:00:01 up 1 day\n\n    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND\n"
+           "   9001 shimie    20   0   1.2g  300m  100m R 187.5   3.0   9:00.00 code\n")
+    assert busiest_from_top(top) == "code"                         # the last sample, not the first
+    assert busiest_from_top(top.replace("187.5", "12.0")) == "" and busiest_from_top("") == ""
+    root = Path(tempfile.mkdtemp())
+    for name, files in {"BAT0": {"capacity": "42\n", "status": "Discharging\n"}, "AC": {"online": "1\n"},
+                        "thermal_zone0": {"type": "acpitz\n", "temp": "50000\n"},
+                        "thermal_zone1": {"type": "x86_pkg_temp\n", "temp": "63000\n"}}.items():
+        (root / name).mkdir()
+        for f, v in files.items():
+            (root / name / f).write_text(v)
+    assert battery(root) == (42, True) and cpu_temp(root) == 63.0 and battery(root / "none") is None
     class Ran:
         def __init__(self, code=0, out="", err=""):
             self.returncode, self.stdout, self.stderr = code, out, err
