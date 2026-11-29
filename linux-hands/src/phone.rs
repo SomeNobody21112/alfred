@@ -118,8 +118,13 @@ pub fn refused(reply: &str) -> Option<String> {
         "blocked",
     ]
     .iter()
-    .any(|w| low.contains(w))
-    .then(|| plain.chars().take(160).collect())
+    .filter_map(|w| low.find(w))
+    .min()
+    .map(|at| {
+        // start at the sentence with the reason, not CallMeBot's "Checking Authorization..." preamble
+        let start = plain.get(..at).and_then(|h| h.rfind(". ")).map_or(0, |i| i + 2);
+        plain.get(start..).unwrap_or(&plain).chars().take(160).collect()
+    })
 }
 
 /// Send it; the reply says what was done.
@@ -207,5 +212,9 @@ mod tests {
                 .starts_with("APIKey is invalid")
         );
         assert!(refused("You need to authorize CallMeBot ... not authorized").is_some());
+        // a real call reply: the reason comes after a long preamble
+        let call = "<p>Checking Authorization for @x...</p> Autorization OK User:@x Starting Telegram Audio Call. \
+                    Script ended before Timeout. Error: Someone reported CallMeBot as spammer. Please, add @CallMeBot_API";
+        assert!(refused(call).unwrap().starts_with("Error: Someone reported CallMeBot as spammer"));
     }
 }
