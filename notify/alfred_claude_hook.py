@@ -82,6 +82,9 @@ def whatsapp(env: dict, text: str) -> None:
     if env.get("WHATSAPP_PHONE") and env.get("WHATSAPP_APIKEY"):
         q = urllib.parse.urlencode({"phone": env["WHATSAPP_PHONE"], "text": text, "apikey": env["WHATSAPP_APIKEY"]})
         print("whatsapp:", clip(get(f"https://api.callmebot.com/whatsapp.php?{q}"), 120))
+    elif env.get("TELEGRAM_USER"):  # CallMeBot's free WhatsApp bot is full: a Telegram text instead
+        q = urllib.parse.urlencode({"user": env["TELEGRAM_USER"], "text": text})
+        print("telegram:", clip(get(f"https://api.callmebot.com/text.php?{q}"), 120))
 
 
 def call(env: dict, text: str) -> None:

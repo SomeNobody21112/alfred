@@ -48,7 +48,9 @@ function readPage() {
 async function typeInto(text, send) {
   const visible = (el) => el.getClientRects().length > 0;
   const boxes = [...document.querySelectorAll('[contenteditable="true"], [contenteditable=""], textarea')].filter(visible);
-  const box = boxes.includes(document.activeElement) ? document.activeElement : boxes[boxes.length - 1];
+  // WhatsApp Web: the open chat's own box, never the search box.
+  const box = document.querySelector('#main footer [contenteditable="true"]') ||
+    (boxes.includes(document.activeElement) ? document.activeElement : boxes[boxes.length - 1]);
   if (!box) return { typed: false, sent: false, detail: "no message box on this page" };
   box.focus();
   const current = () => (box.value ?? box.innerText).trim();
@@ -83,15 +85,63 @@ async function wake(tabId) {
   await new Promise((r) => setTimeout(r, 3000));
 }
 
-async function run(tabId, func, args = []) {
+async function run(tabId, func, args = [], world = "ISOLATED") {
   if ((await chrome.tabs.get(tabId)).discarded) await wake(tabId);
   await allowed(tabId); // again right before injecting: the tab may have moved to Instagram meanwhile
-  const [r] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+  const [r] = await chrome.scripting.executeScript({ target: { tabId }, func, args, world });
   return r.result;
+}
+
+// WhatsApp Web through WPPConnect's wa-js (vendor/, Apache-2.0): it reads WhatsApp's own chat
+// list, so a name finds the chat even when it isn't on screen. Injected only into WhatsApp.
+const WA_JS = "vendor/wppconnect-wa.js";
+
+async function waTab(tabId) {
+  const t = await chrome.tabs.get(tabId);
+  if (new URL(t.url || "about:blank").host !== "web.whatsapp.com") throw new Error("that tab isn't WhatsApp Web");
+  if (!(await run(tabId, () => !!window.WPP, [], "MAIN"))) {
+    await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: [WA_JS] });
+  }
+}
+
+// The functions below run inside WhatsApp's page (MAIN world): each must stand alone.
+async function waChats() {
+  const WPP = window.WPP;
+  if (!WPP.isFullReady) await new Promise((done) => { WPP.onFullReady(done); setTimeout(done, 8000); });
+  if (!WPP.isFullReady) return { error: "WhatsApp Web hasn't finished loading (or isn't logged in)" };
+  const mine = [WPP.conn.getMyUserId(), WPP.conn.getMyUserLid()].filter(Boolean).map((w) => w._serialized);
+  const out = new Map();
+  for (const c of await WPP.chat.list()) {
+    const id = c.id._serialized;
+    out.set(id, { id, title: c.formattedTitle || c.name || c.contact?.name || c.contact?.pushname || "", chat: true, me: mine.includes(id) });
+  }
+  for (const c of await WPP.contact.list({ onlyMyContacts: true })) {
+    const id = c.id._serialized;
+    if (!out.has(id)) out.set(id, { id, title: c.name || c.formattedName || c.pushname || "", chat: false, me: mine.includes(id) });
+  }
+  if (mine[0] && ![...out.values()].some((c) => c.me)) out.set(mine[0], { id: mine[0], title: "You", chat: false, me: true });
+  return { chats: [...out.values()].filter((c) => c.title) };
+}
+
+async function waOpen(id) {
+  const WPP = window.WPP;
+  const target = (await WPP.chat.find(id)).id._serialized; // a contact's chat may have another id
+  await WPP.chat.openChatBottom(target);
+  const active = () => WPP.chat.getActiveChat()?.id?._serialized || null;
+  for (let i = 0; i < 40 && !(active() === target && document.querySelector('#main footer [contenteditable="true"]')); i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return { active: active(), opened: active() === target };
+}
+
+function waActive() {
+  return window.WPP?.chat.getActiveChat()?.id?._serialized || null;
 }
 
 async function handle(r) {
   switch (r.op) {
+    case "version": return { version: chrome.runtime.getManifest().version };
+    case "reload": setTimeout(() => chrome.runtime.reload(), 200); return { ok: true };
     case "tabs": {
       const win = await chrome.windows.getLastFocused().catch(() => null);
       const tabs = (await chrome.tabs.query({})).filter((t) => !offLimits(t));
@@ -109,7 +159,13 @@ async function handle(r) {
     case "close": await chrome.tabs.remove(r.tab); return { ok: true };
     case "focus": await focus(r.tab); return { ok: true };
     case "read": return run(r.tab, readPage);
-    case "type": await focus(r.tab); return run(r.tab, typeInto, [r.text, !!r.send]);
+    case "type":
+      await focus(r.tab);
+      // WhatsApp: still the chat sir chose (he may have clicked elsewhere while Allow was up).
+      if (r.chat && (await run(r.tab, waActive, [], "MAIN")) !== r.chat) throw new Error("that chat is no longer open");
+      return run(r.tab, typeInto, [r.text, !!r.send]);
+    case "wa_chats": await waTab(r.tab); return run(r.tab, waChats, [], "MAIN");
+    case "wa_open": await waTab(r.tab); await focus(r.tab); return run(r.tab, waOpen, [r.chat], "MAIN");
   }
   throw new Error(`unknown op ${r.op}`);
 }

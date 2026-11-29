@@ -44,7 +44,11 @@ async fn main() -> Result<()> {
         }
         ["ring", "--phone", how, label @ ..] => {
             let label = label.join(" ");
-            let label = if label.trim().is_empty() { "Timer" } else { label.trim() };
+            let label = if label.trim().is_empty() {
+                "Timer"
+            } else {
+                label.trim()
+            };
             let op = linux_hands::phone::PhoneOp::parse(how)
                 .ok_or_else(|| anyhow::anyhow!("--phone takes whatsapp or call, not {how}"))?;
             // Phone first: the local ring waits on speech, and sir may be away from the laptop.

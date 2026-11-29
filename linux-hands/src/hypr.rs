@@ -127,7 +127,8 @@ pub fn find<'a>(query: &str, clients: &'a [Client]) -> Option<&'a Client> {
 #[must_use]
 pub fn spoken_alias(name: &str) -> &str {
     match norm(name).as_str() {
-        "browser" | "mybrowser" | "webbrowser" | "thebrowser" | "break" | "brave" | "bravebrowser" => "brave",
+        "browser" | "mybrowser" | "webbrowser" | "thebrowser" | "break" | "brave"
+        | "bravebrowser" => "brave",
         "terminal" | "theterminal" => "kitty",
         "music" | "mymusic" => "spotify",
         "vscode" | "code" | "visualstudiocode" => "code",
@@ -137,13 +138,17 @@ pub fn spoken_alias(name: &str) -> &str {
 
 /// The focused workspace's id.
 pub async fn active_workspace(r: &Runner) -> Result<i64> {
-    let out = r.run("hyprctl", &["activeworkspace", "-j"], TIMEOUT).await?;
+    let out = r
+        .run("hyprctl", &["activeworkspace", "-j"], TIMEOUT)
+        .await?;
     if !out.success {
         bail!("hyprctl failed: {}", out.reason());
     }
     let v: serde_json::Value =
         serde_json::from_str(&out.stdout).map_err(|e| anyhow!("unexpected hyprctl output: {e}"))?;
-    v["id"].as_i64().ok_or_else(|| anyhow!("hyprctl gave no workspace id"))
+    v["id"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("hyprctl gave no workspace id"))
 }
 
 pub async fn clients(r: &Runner) -> Result<Vec<Client>> {
@@ -204,7 +209,9 @@ pub fn window_expr(action: WindowAction, address: &str) -> Result<String> {
             format!("hl.dsp.window.move({{ {w}, workspace = '{ws}', follow = false }})")
         }
         WindowAction::Hide => {
-            format!("hl.dsp.window.move({{ {w}, workspace = '{HIDDEN_WORKSPACE}', follow = false }})")
+            format!(
+                "hl.dsp.window.move({{ {w}, workspace = '{HIDDEN_WORKSPACE}', follow = false }})"
+            )
         }
     })
 }

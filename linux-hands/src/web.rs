@@ -234,7 +234,10 @@ pub fn format_summary(summary: &Value) -> Result<String> {
 pub async fn news(query: Option<&str>) -> Result<String> {
     const EDITION: [(&str, &str); 3] = [("hl", "en-IN"), ("gl", "IN"), ("ceid", "IN:en")];
     let (url, heading) = match query {
-        Some(q) => ("https://news.google.com/rss/search", format!("Latest on {q}")),
+        Some(q) => (
+            "https://news.google.com/rss/search",
+            format!("Latest on {q}"),
+        ),
         None => ("https://news.google.com/rss", "Top stories".to_owned()),
     };
     let mut params: Vec<(&str, &str)> = EDITION.to_vec();
@@ -251,7 +254,11 @@ pub async fn news(query: Option<&str>) -> Result<String> {
     if !status.is_success() {
         return Err(anyhow!("Google News answered {status}"));
     }
-    format_news(&resp.text().await.context("reading the news feed")?, &heading, 6)
+    format_news(
+        &resp.text().await.context("reading the news feed")?,
+        &heading,
+        6,
+    )
 }
 
 /// The first `n` headlines of an RSS feed as one numbered paragraph.
@@ -262,7 +269,11 @@ pub fn format_news(xml: &str, heading: &str, n: usize) -> Result<String> {
         .filter_map(|item| {
             let start = item.find("<title>")? + "<title>".len();
             let end = start + item[start..].find("</title>")?;
-            let t = unescape_xml(item[start..end].trim_start_matches("<![CDATA[").trim_end_matches("]]>"));
+            let t = unescape_xml(
+                item[start..end]
+                    .trim_start_matches("<![CDATA[")
+                    .trim_end_matches("]]>"),
+            );
             (!t.trim().is_empty()).then(|| t.trim().to_owned())
         })
         .take(n)
@@ -270,7 +281,11 @@ pub fn format_news(xml: &str, heading: &str, n: usize) -> Result<String> {
     if titles.is_empty() {
         return Err(anyhow!("No news found for that."));
     }
-    let list: Vec<String> = titles.iter().enumerate().map(|(i, t)| format!("{}. {t}", i + 1)).collect();
+    let list: Vec<String> = titles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{}. {t}", i + 1))
+        .collect();
     Ok(format!("{heading}: {}", list.join(" ")))
 }
 
@@ -303,7 +318,14 @@ mod tests {
         );
         assert!(format_news(xml, "x", 1).unwrap().ends_with("ESPNcricinfo"));
         // The channel's own <title> is not a headline; an empty feed is an error.
-        assert!(format_news("<rss><channel><title>Google News</title></channel></rss>", "x", 5).is_err());
+        assert!(
+            format_news(
+                "<rss><channel><title>Google News</title></channel></rss>",
+                "x",
+                5
+            )
+            .is_err()
+        );
     }
 
     #[test]

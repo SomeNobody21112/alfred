@@ -29,6 +29,14 @@ CASES = CASES + [
     ("watch-call", "call me when Rahul messages me on Instagram", "watch", {"action": "add", "source": "instagram", "call": True}),
     ("watch-list", "what are you keeping an eye out for?", "watch", {"action": "list"}),
     ("watch-cancel", "stop watching for the GTA news", "watch", {"action": "cancel", "what": "gta"}),
+    ("wa-paste", "paste this in my WhatsApp chat with Priya", "whatsapp", {"chat": "priya", "clipboard": True, "send": [False, None]}),
+    ("wa-type", "type on my way in the family group on WhatsApp", "whatsapp", {"chat": "family", "text": "on my way", "send": [False, None]}),
+    ("wa-send", "WhatsApp Rahul that I'll be late and send it", "whatsapp", {"chat": "rahul", "text": "late", "send": True}),
+    ("wa-open", "open my WhatsApp chat with Mom", "whatsapp", {"chat": "mom", "text": None}),
+    ("brave-profile", "open Brave in my kannan account", "open_app", {"name": "brave", "profile": "kannan"}),
+    ("brave-switch", "switch to my somenobody account in the browser", "open_app", {"name": "brave", "profile": "somenobody"}),
+    ("tab-reopen", "oops, I closed that by mistake, get the tab back", "browser", {"action": "reopen"}),
+    ("web-page", "what's on the front page of Hacker News right now", "read_web_page", {"url": "ycombinator"}),
 ]
 
 

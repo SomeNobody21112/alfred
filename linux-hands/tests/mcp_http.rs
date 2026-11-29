@@ -194,6 +194,7 @@ async fn lists_every_tool_with_a_schema() {
             "volume",
             "weather",
             "web_search",
+            "whatsapp",
             "wifi",
             "window"
         ]
@@ -251,7 +252,10 @@ async fn background_play_hides_spotify_not_a_spotify_tab() {
     s.fake.respond("hyprctl dispatch", Output::ok("ok"));
     let mut c = Session::open(&s.url).await;
     let (text, err) = c
-        .tool("media", json!({"action":"play","song":"Believer","background":true}))
+        .tool(
+            "media",
+            json!({"action":"play","song":"Believer","background":true}),
+        )
         .await;
     assert!(!err && text == "Starting Believer on Spotify.", "{text}");
     let want = "hyprctl dispatch hl.dsp.window.move({ window = 'address:0x5f', workspace = 'special:background', follow = false })";
@@ -263,14 +267,63 @@ async fn background_play_hides_spotify_not_a_spotify_tab() {
     }
     let calls = s.fake.calls();
     assert!(calls.iter().any(|c| c == want), "{calls:?}");
-    assert!(!calls.iter().any(|c| c.contains("0xb1")), "the browser tab was touched: {calls:?}");
+    assert!(
+        !calls.iter().any(|c| c.contains("0xb1")),
+        "the browser tab was touched: {calls:?}"
+    );
     // Without background, nothing is hidden (once the first request's watcher, ~3 s, is done).
     tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
     let before = s.fake.calls().len();
-    let (_, err) = c.tool("media", json!({"action":"play","song":"Believer"})).await;
+    let (_, err) = c
+        .tool("media", json!({"action":"play","song":"Believer"}))
+        .await;
     assert!(!err);
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    assert!(!s.fake.calls()[before..].iter().any(|c| c.contains("special:background")));
+    assert!(
+        !s.fake.calls()[before..]
+            .iter()
+            .any(|c| c.contains("special:background"))
+    );
+}
+
+#[tokio::test]
+async fn reopen_tab_presses_keys_only_in_brave() {
+    let s = start().await;
+    s.fake.respond(
+        "hyprctl clients -j",
+        Output::ok(r#"[{"address":"0xk1","class":"kitty","title":"zsh","workspace":{"id":1,"name":"1"},"focusHistoryID":0},
+                      {"address":"0xb2","class":"brave-browser","title":"Docs","workspace":{"id":2,"name":"2"},"focusHistoryID":1}]"#),
+    );
+    s.fake.respond("hyprctl dispatch", Output::ok("ok"));
+    // Focus didn't move: kitty still has it, where Ctrl+Shift+T opens a terminal tab.
+    s.fake.respond(
+        "hyprctl activewindow -j",
+        Output::ok(r#"{"class":"kitty"}"#),
+    );
+    let mut c = Session::open(&s.url).await;
+    let (text, err) = c.tool("browser", json!({"action":"reopen"})).await;
+    assert!(err && text.contains("pressed nothing"), "{text}");
+    assert!(
+        !s.fake.calls().iter().any(|l| l.starts_with("wtype")),
+        "{:?}",
+        s.fake.calls()
+    );
+    s.fake.respond(
+        "hyprctl activewindow -j",
+        Output::ok(r#"{"class":"brave-browser"}"#),
+    );
+    s.fake.respond("wtype", Output::ok(""));
+    let (text, err) = c.tool("browser", json!({"action":"reopen"})).await;
+    assert!(!err && text == "Reopened the last closed tab.", "{text}");
+    let calls = s.fake.calls();
+    assert!(
+        calls.contains(&"hyprctl dispatch hl.dsp.focus({ window = 'address:0xb2' })".to_owned()),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.last().unwrap(),
+        "wtype -M ctrl -M shift -k t -m shift -m ctrl"
+    );
 }
 
 #[tokio::test]
@@ -383,7 +436,10 @@ async fn timers_are_scheduled_with_systemd_and_listed() {
     );
     // And the hardware clock is set to wake a suspended laptop for it.
     let epoch: i64 = arm.rsplit(' ').next().unwrap().parse().unwrap();
-    assert!(arm.starts_with("sh -c ") && (epoch - due.timestamp()).abs() <= 2, "{arm}");
+    assert!(
+        arm.starts_with("sh -c ") && (epoch - due.timestamp()).abs() <= 2,
+        "{arm}"
+    );
     let (text, err) = c
         .tool("timer", json!({"action":"set","duration":"soon"}))
         .await;
@@ -399,7 +455,11 @@ async fn timers_are_scheduled_with_systemd_and_listed() {
         "{text}"
     );
     let calls = s.fake.calls();
-    assert!(calls[calls.len() - 2].contains(" --on-calendar="), "{:?}", calls);
+    assert!(
+        calls[calls.len() - 2].contains(" --on-calendar="),
+        "{:?}",
+        calls
+    );
 
     let next_us = (chrono::Local::now().timestamp_micros() + 300_000_000).to_string();
     s.fake.respond(
@@ -458,12 +518,20 @@ async fn todo_add_list_done() {
     let mut c = Session::open(&s.url).await;
     let (text, _) = c.tool("todo", json!({"action":"list"})).await;
     assert!(text.contains("empty"), "{text}");
-    c.tool("todo", json!({"action":"add","text":"buy milk"})).await;
-    c.tool("todo", json!({"action":"add","text":"email the HPE recruiter"})).await;
-    c.tool("todo", json!({"action":"add","text":"fix wake word"})).await;
+    c.tool("todo", json!({"action":"add","text":"buy milk"}))
+        .await;
+    c.tool(
+        "todo",
+        json!({"action":"add","text":"email the HPE recruiter"}),
+    )
+    .await;
+    c.tool("todo", json!({"action":"add","text":"fix wake word"}))
+        .await;
     let (text, _) = c.tool("todo", json!({"action":"done","text":"2"})).await;
     assert!(text.contains("email the HPE recruiter"), "{text}");
-    let (text, _) = c.tool("todo", json!({"action":"done","text":"wake word"})).await;
+    let (text, _) = c
+        .tool("todo", json!({"action":"done","text":"wake word"}))
+        .await;
     assert!(text.contains("fix wake word"), "{text}");
     let (text, err) = c.tool("todo", json!({"action":"done","text":"9"})).await;
     assert!(err && text.contains("Nothing open"), "{text}");
@@ -491,11 +559,17 @@ async fn todo_add_list_done() {
 async fn start_claude_opens_code_and_kitty() {
     let s = start().await;
     let mut c = Session::open(&s.url).await;
-    let proj = s.data_dir.join("Projects").join(format!("Hands-Proj-{}", std::process::id()));
+    let proj = s
+        .data_dir
+        .join("Projects")
+        .join(format!("Hands-Proj-{}", std::process::id()));
     std::fs::create_dir_all(&proj).unwrap();
     let want = format!("hands proj {}", std::process::id());
     let (text, err) = c
-        .tool("start_claude", json!({"project": want, "task":"fix the tests"}))
+        .tool(
+            "start_claude",
+            json!({"project": want, "task":"fix the tests"}),
+        )
         .await;
     std::fs::remove_dir_all(&proj).unwrap();
     assert!(!err, "{text}");
@@ -503,17 +577,26 @@ async fn start_claude_opens_code_and_kitty() {
     let d = proj.display();
     assert_eq!(calls[0], format!("code {d}"));
     assert!(
-        calls[1].starts_with(&format!("kitty --directory {d} --title Claude: Hands-Proj-"))
-            && calls[1].contains(" claude --settings ")
+        calls[1].starts_with(&format!(
+            "kitty --directory {d} --title Claude: Hands-Proj-"
+        )) && calls[1].contains(" claude --settings ")
             && calls[1].ends_with("claude-hooks.json fix the tests"),
         "{}",
         calls[1]
     );
     let hooks = std::fs::read_to_string(s.data_dir.join("claude-hooks.json")).unwrap();
-    assert!(hooks.contains("\"Stop\"") && hooks.contains("alfred-claude-hook"), "{hooks}");
+    assert!(
+        hooks.contains("\"Stop\"") && hooks.contains("alfred-claude-hook"),
+        "{hooks}"
+    );
     let (text, _) = c.tool("recall_work", json!({})).await;
-    assert!(text.contains("started Hands-Proj-") && text.contains("fix the tests"), "{text}");
-    let (text, err) = c.tool("start_claude", json!({"project":"no such thing zzq"})).await;
+    assert!(
+        text.contains("started Hands-Proj-") && text.contains("fix the tests"),
+        "{text}"
+    );
+    let (text, err) = c
+        .tool("start_claude", json!({"project":"no such thing zzq"}))
+        .await;
     assert!(err && text.contains("can't find"), "{text}");
 }
 
@@ -588,13 +671,22 @@ async fn read_file_reads_lists_and_refuses_secrets() {
     std::fs::write(notes.join("plan.txt"), "study DLCO chapter 3").unwrap();
     std::fs::write(notes.join(".env"), "GROQ_API_KEY=x").unwrap();
     std::fs::write(notes.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
-    let (text, err) = c.tool("read_file", json!({"target":"~/Documents/plan.txt"})).await;
+    let (text, err) = c
+        .tool("read_file", json!({"target":"~/Documents/plan.txt"}))
+        .await;
     assert!(!err && text == "study DLCO chapter 3", "{text}");
     let (text, _) = c.tool("read_file", json!({"target":"~/Documents"})).await;
-    assert!(text.contains("3 item(s)") && text.contains("sub/") && !text.contains(".env"), "{text}");
-    let (text, err) = c.tool("read_file", json!({"target":"~/Documents/.env"})).await;
+    assert!(
+        text.contains("3 item(s)") && text.contains("sub/") && !text.contains(".env"),
+        "{text}"
+    );
+    let (text, err) = c
+        .tool("read_file", json!({"target":"~/Documents/.env"}))
+        .await;
     assert!(err && text.contains("keys or passwords"), "{text}");
-    let (text, err) = c.tool("read_file", json!({"target":"~/Documents/blob.bin"})).await;
+    let (text, err) = c
+        .tool("read_file", json!({"target":"~/Documents/blob.bin"}))
+        .await;
     assert!(err && text.contains("not a text file"), "{text}");
     let (text, err) = c.tool("read_file", json!({"target":"~/nope.txt"})).await;
     assert!(err && text.contains("does not exist"), "{text}");
@@ -603,14 +695,30 @@ async fn read_file_reads_lists_and_refuses_secrets() {
 #[tokio::test]
 async fn media_seeks_and_plays_a_named_song() {
     let s = start().await;
-    s.fake.respond("playerctl -p playerctld metadata", Output::ok("Playing|Imagine Dragons|Believer\n"));
+    s.fake.respond(
+        "playerctl -p playerctld metadata",
+        Output::ok("Playing|Imagine Dragons|Believer\n"),
+    );
     let mut c = Session::open(&s.url).await;
-    let (text, err) = c.tool("media", json!({"action":"rewind","seconds":"10"})).await;
-    assert!(!err && text == "Playing: Believer by Imagine Dragons.", "{text}");
+    let (text, err) = c
+        .tool("media", json!({"action":"rewind","seconds":"10"}))
+        .await;
+    assert!(
+        !err && text == "Playing: Believer by Imagine Dragons.",
+        "{text}"
+    );
     let (_, err) = c.tool("media", json!({"action":"forward"})).await;
     assert!(!err);
-    let (text, err) = c.tool("media", json!({"action":"play","song":"Loser by Tame Impala"})).await;
-    assert!(!err && text == "Starting Loser by Tame Impala on Spotify.", "{text}");
+    let (text, err) = c
+        .tool(
+            "media",
+            json!({"action":"play","song":"Loser by Tame Impala"}),
+        )
+        .await;
+    assert!(
+        !err && text == "Starting Loser by Tame Impala on Spotify.",
+        "{text}"
+    );
     let calls = s.fake.calls();
     assert_eq!(calls[0], "playerctl -p playerctld position 10-");
     assert_eq!(calls[2], "playerctl -p playerctld position 10+");
@@ -621,12 +729,27 @@ async fn media_seeks_and_plays_a_named_song() {
             "env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify --uri=spotify:search:alfred-play:song:Loser+by+Tame+Impala",
         ]
     );
-    let (text, _) = c.tool("media", json!({"action":"play","song":"gym","kind":"playlist","shuffle":true})).await;
+    let (text, _) = c
+        .tool(
+            "media",
+            json!({"action":"play","song":"gym","kind":"playlist","shuffle":true}),
+        )
+        .await;
     assert_eq!(text, "Shuffling the gym playlist on Spotify.");
-    let (text, _) = c.tool("media", json!({"action":"play","kind":"liked_songs"})).await;
+    let (text, _) = c
+        .tool("media", json!({"action":"play","kind":"liked_songs"}))
+        .await;
     assert_eq!(text, "Starting your Liked Songs on Spotify.");
     let calls = s.fake.calls();
     let n = calls.len();
-    assert!(calls[n - 3].ends_with("--uri=spotify:search:alfred-play:playlist.shuffle:gym"), "{}", calls[n - 3]);
-    assert!(calls[n - 1].ends_with("--uri=spotify:search:alfred-play:liked:"), "{}", calls[n - 1]);
+    assert!(
+        calls[n - 3].ends_with("--uri=spotify:search:alfred-play:playlist.shuffle:gym"),
+        "{}",
+        calls[n - 3]
+    );
+    assert!(
+        calls[n - 1].ends_with("--uri=spotify:search:alfred-play:liked:"),
+        "{}",
+        calls[n - 1]
+    );
 }

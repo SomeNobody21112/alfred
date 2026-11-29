@@ -26,3 +26,24 @@ jobs:
       # No desktop on the runner: every tool runs against the fake runner,
       # over real HTTP, the same way Fono calls it.
       - run: cargo test
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy onnxruntime
+      # Self-checks only: no models, keys, microphone or desktop on the runner.
+      - run: python brain/alfred_brain.py --self-test
+      - run: python followup/alfred_followup.py --self-test
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --check browser/extension/background.js
+      - run: python3 -m json.tool browser/extension/manifest.json > /dev/null
+      # wa-js is vendored unmodified: its hash must match the npm release named in vendor/README.txt.
+      - run: echo "52055572c663e873c180b01de2c6cfb137cf29aca51109c2e573a2c0fe5cf442  browser/extension/vendor/wppconnect-wa.js" | sha256sum -c

@@ -66,20 +66,31 @@ pub fn request(env: &HashMap<String, String>, op: PhoneOp, text: &str) -> Result
         )
     };
     let url = match op {
-        PhoneOp::Whatsapp => {
-            let (phone, apikey) = key("WHATSAPP_PHONE")
-                .zip(key("WHATSAPP_APIKEY"))
-                .ok_or_else(|| missing("WhatsApp"))?;
-            reqwest::Url::parse_with_params(
+        PhoneOp::Whatsapp => match (
+            key("WHATSAPP_PHONE").zip(key("WHATSAPP_APIKEY")),
+            key("TELEGRAM_USER"),
+        ) {
+            (Some((phone, apikey)), _) => reqwest::Url::parse_with_params(
                 "https://api.callmebot.com/whatsapp.php",
                 [("phone", phone), ("text", text), ("apikey", apikey)],
-            )
-        }
+            ),
+            // CallMeBot's free WhatsApp bot has been full since 2026-11-22: a Telegram text instead.
+            (None, Some(user)) => reqwest::Url::parse_with_params(
+                "https://api.callmebot.com/text.php",
+                [("user", user), ("text", text)],
+            ),
+            (None, None) => return Err(missing("WhatsApp")),
+        },
         PhoneOp::Call => {
             let user = key("TELEGRAM_USER").ok_or_else(|| missing("call"))?;
             reqwest::Url::parse_with_params(
                 "https://api.callmebot.com/start.php",
-                [("user", user), ("text", text), ("lang", "en-GB-Standard-B"), ("rpt", "2")],
+                [
+                    ("user", user),
+                    ("text", text),
+                    ("lang", "en-GB-Standard-B"),
+                    ("rpt", "2"),
+                ],
             )
         }
     };
@@ -97,10 +108,18 @@ pub fn refused(reply: &str) -> Option<String> {
         .join(" ");
     let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     let low = plain.to_lowercase();
-    ["invalid", "error", "not allowed", "not authorized", "unauthorized", "denied", "blocked"]
-        .iter()
-        .any(|w| low.contains(w))
-        .then(|| plain.chars().take(160).collect())
+    [
+        "invalid",
+        "error",
+        "not allowed",
+        "not authorized",
+        "unauthorized",
+        "denied",
+        "blocked",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+    .then(|| plain.chars().take(160).collect())
 }
 
 /// Send it; the reply says what was done.
@@ -113,6 +132,7 @@ pub async fn send(op: PhoneOp, text: &str) -> Result<String> {
         .map(|t| parse_env(&t))
         .unwrap_or_default();
     let url = request(&env, op, text)?;
+    let telegram_text = url.path() == "/text.php";
     let resp = reqwest::Client::builder()
         .timeout(TIMEOUT)
         .build()
@@ -130,6 +150,9 @@ pub async fn send(op: PhoneOp, text: &str) -> Result<String> {
         return Err(anyhow!("CallMeBot refused: {why}"));
     }
     Ok(match op {
+        PhoneOp::Whatsapp if telegram_text => {
+            "Sent to sir on Telegram (WhatsApp isn't set up).".to_owned()
+        }
         PhoneOp::Whatsapp => "WhatsApp message sent to sir.".to_owned(),
         PhoneOp::Call => "Calling sir now.".to_owned(),
     })
@@ -141,17 +164,36 @@ mod tests {
 
     #[test]
     fn env_and_requests() {
-        let env = parse_env("# keys\nWHATSAPP_PHONE=+911234567890\nWHATSAPP_APIKEY=\"42\"\nTELEGRAM_USER=@sir\n");
+        let env = parse_env(
+            "# keys\nWHATSAPP_PHONE=+911234567890\nWHATSAPP_APIKEY=\"42\"\nTELEGRAM_USER=@sir\n",
+        );
         let wa = request(&env, PhoneOp::Whatsapp, "Tea & toast?").unwrap();
         assert_eq!(wa.host_str(), Some("api.callmebot.com"));
         assert_eq!(wa.path(), "/whatsapp.php");
         let q: HashMap<_, _> = wa.query_pairs().into_owned().collect();
-        assert_eq!((q["phone"].as_str(), q["apikey"].as_str(), q["text"].as_str()), ("+911234567890", "42", "Tea & toast?"));
+        assert_eq!(
+            (
+                q["phone"].as_str(),
+                q["apikey"].as_str(),
+                q["text"].as_str()
+            ),
+            ("+911234567890", "42", "Tea & toast?")
+        );
         let call = request(&env, PhoneOp::Call, "Wake up").unwrap();
         assert_eq!(call.path(), "/start.php");
         assert!(call.query().unwrap().contains("user=%40sir"));
+        let tg = request(&parse_env("TELEGRAM_USER=@sir\n"), PhoneOp::Whatsapp, "Hi").unwrap();
+        assert_eq!(tg.path(), "/text.php");
+        assert!(
+            tg.query().unwrap().contains("user=%40sir") && tg.query().unwrap().contains("text=Hi")
+        );
         let none = parse_env("WHATSAPP_PHONE=+91\n");
-        assert!(request(&none, PhoneOp::Whatsapp, "x").unwrap_err().to_string().contains("WhatsApp keys"));
+        assert!(
+            request(&none, PhoneOp::Whatsapp, "x")
+                .unwrap_err()
+                .to_string()
+                .contains("WhatsApp keys")
+        );
         assert!(request(&none, PhoneOp::Call, "x").is_err());
         assert_eq!(PhoneOp::parse(PhoneOp::Call.as_str()), Some(PhoneOp::Call));
     }
@@ -159,7 +201,11 @@ mod tests {
     #[test]
     fn refusals_are_errors_and_success_is_not() {
         assert!(refused("<p>Message queued. You will receive it in a few seconds.</p>").is_none());
-        assert!(refused("<b>APIKey is invalid.</b> Please check").unwrap().starts_with("APIKey is invalid"));
+        assert!(
+            refused("<b>APIKey is invalid.</b> Please check")
+                .unwrap()
+                .starts_with("APIKey is invalid")
+        );
         assert!(refused("You need to authorize CallMeBot ... not authorized").is_some());
     }
 }

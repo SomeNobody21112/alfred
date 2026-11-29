@@ -221,7 +221,22 @@ impl Runner {
                 }
             }
             Self::Real => {
-                let mut child = Command::new(prog)
+                // systemd-run would start even for a missing program, so check here.
+                if !crate::on_path(prog) {
+                    return Err(anyhow!("`{prog}` is not installed"));
+                }
+                // In a scope of its own: left in this service's cgroup, an app (Brave's tabs,
+                // VS Code, Spotify) was killed whenever linux-hands restarted.
+                let mut child = Command::new("systemd-run")
+                    .args([
+                        "--user",
+                        "--scope",
+                        "--slice=app.slice",
+                        "--collect",
+                        "--quiet",
+                        "--",
+                        prog,
+                    ])
                     .args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

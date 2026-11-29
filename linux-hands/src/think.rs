@@ -20,10 +20,10 @@ on facts you cannot know (today's prices, news, the user's files), say so briefl
 
 /// The Groq key: `GROQ_API_KEY` if set, else the one in Fono's secrets file.
 pub fn groq_key() -> Result<String> {
-    if let Ok(k) = std::env::var("GROQ_API_KEY") {
-        if !k.trim().is_empty() {
-            return Ok(k.trim().to_owned());
-        }
+    if let Ok(k) = std::env::var("GROQ_API_KEY")
+        && !k.trim().is_empty()
+    {
+        return Ok(k.trim().to_owned());
     }
     let path = crate::home().join(".config/fono/secrets.toml");
     let text = std::fs::read_to_string(&path)
@@ -87,7 +87,9 @@ pub fn answer_from(reply: &Value) -> Result<String> {
         return Ok(text.to_owned());
     }
     if choice["finish_reason"] == "length" {
-        return Err(anyhow!("The deep-thinking model ran out of room; ask a narrower question."));
+        return Err(anyhow!(
+            "The deep-thinking model ran out of room; ask a narrower question."
+        ));
     }
     Err(anyhow!("The deep-thinking model gave no answer."))
 }
@@ -110,7 +112,12 @@ mod tests {
         let ok = json!({"choices": [{"message": {"content": "  Buy the ThinkPad.  "}, "finish_reason": "stop"}]});
         assert_eq!(answer_from(&ok).unwrap(), "Buy the ThinkPad.");
         let cut = json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]});
-        assert!(answer_from(&cut).unwrap_err().to_string().contains("ran out of room"));
+        assert!(
+            answer_from(&cut)
+                .unwrap_err()
+                .to_string()
+                .contains("ran out of room")
+        );
         assert!(answer_from(&json!({"choices": []})).is_err());
     }
 }

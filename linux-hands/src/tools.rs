@@ -89,6 +89,10 @@ pub struct OpenAppArgs {
     /// goes to a hidden workspace instead of the screen.
     #[serde(default)]
     pub background: bool,
+    /// Brave only: which of sir's accounts (Brave profiles) to open it in, as he
+    /// said it ("somenobody", "kannan"). Leave empty: Brave opens in his Personal account.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
@@ -218,7 +222,12 @@ pub enum PlayKind {
     #[serde(alias = "band", alias = "singer")]
     Artist,
     Playlist,
-    #[serde(alias = "liked_songs", alias = "favourites", alias = "favorites", alias = "saved")]
+    #[serde(
+        alias = "liked_songs",
+        alias = "favourites",
+        alias = "favorites",
+        alias = "saved"
+    )]
     Liked,
 }
 
@@ -334,13 +343,22 @@ pub enum BrowserOp {
     Type,
     #[serde(alias = "reply", alias = "message")]
     Send,
+    /// Bring back the last closed tab (Ctrl+Shift+T).
+    #[serde(
+        alias = "restore",
+        alias = "undo_close",
+        alias = "reopen_tab",
+        alias = "bring_back"
+    )]
+    Reopen,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BrowserArgs {
     /// list (say the open tabs), switch (bring a tab to the front), close, read
     /// (the latest chat or text on a tab), type (a draft into its message box, not
-    /// sent) or send (sir clicks Allow first). Which tab goes in `tab`, never here.
+    /// sent), send (sir clicks Allow first) or reopen (bring back the last closed
+    /// tab, Ctrl+Shift+T). Which tab goes in `tab`, never here.
     pub action: BrowserOp,
     /// Which tab, in sir's words: "current", "first", "last", "3", "second
     /// last", a site or title like "instagram" or "whatsapp", "camera" (the tab
@@ -351,6 +369,23 @@ pub struct BrowserArgs {
     /// For type and send: the exact message, as sir approved it.
     #[serde(default)]
     pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WhatsappArgs {
+    /// Whose chat: a contact or group name as sir said it ("Priya", "family group").
+    pub chat: String,
+    /// The message for the box, exactly as sir dictated it. Leave empty when he
+    /// says paste (set clipboard) or only wants the chat opened.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// true when sir says paste: what is on his clipboard goes in the box.
+    #[serde(default)]
+    pub clipboard: bool,
+    /// true only when sir said to send it (he clicks Allow first). Otherwise the
+    /// message stays a draft in the box for him to check.
+    #[serde(default)]
+    pub send: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -558,10 +593,29 @@ impl Hands {
     // ----- apps and windows -----
 
     #[tool(
-        description = "Open (launch) an installed application by name, e.g. firefox, files, terminal, vs code, settings."
+        description = "Open (launch) an installed application by name, e.g. firefox, files, terminal, vs code, settings. Brave opens in sir's Personal account unless he names another of his accounts (profile): \"open Brave in my kannan account\", \"switch to my somenobody account\"."
     )]
     async fn open_app(&self, Parameters(a): Parameters<OpenAppArgs>) -> ToolResult {
-        report(self.open_app_impl(&a.name, a.background).await)
+        report(
+            self.open_app_impl(&a.name, a.background, a.profile.as_deref().unwrap_or(""))
+                .await,
+        )
+    }
+
+    /// A new Brave window in one of sir's profiles (empty = Personal), optionally at `url`.
+    fn open_brave(&self, profile: &str, url: Option<&str>) -> Result<String> {
+        let mut all = crate::browser::profiles(
+            &std::fs::read_to_string(crate::browser::local_state()).unwrap_or_default(),
+        );
+        if all.is_empty() {
+            all.push(("Default".into(), "Personal".into())); // Brave never run yet: it makes Default
+        }
+        let (dir, name) = crate::browser::pick_profile(profile, &all)?;
+        let flag = format!("--profile-directory={dir}");
+        let mut args = vec![flag.as_str()];
+        args.extend(url);
+        self.runner.spawn_detached("brave", &args)?;
+        Ok(format!("Opening Brave in your {name} account."))
     }
 
     /// Once `app`'s window shows up (a cold start takes seconds), move it to the
@@ -575,10 +629,11 @@ impl Hands {
                 if let Ok(clients) = hypr::clients(&runner).await {
                     // Class only: a browser tab titled "Spotify" must never be the one hidden.
                     if let Some(c) = clients.iter().find(|c| hypr::class_is(&c.class, &app)) {
-                        if c.workspace.name != hypr::HIDDEN_WORKSPACE {
-                            if let Ok(expr) = hypr::window_expr(hypr::WindowAction::Hide, &c.address) {
-                                let _ = hypr::dispatch(&runner, &expr).await;
-                            }
+                        if c.workspace.name != hypr::HIDDEN_WORKSPACE
+                            && let Ok(expr) =
+                                hypr::window_expr(hypr::WindowAction::Hide, &c.address)
+                        {
+                            let _ = hypr::dispatch(&runner, &expr).await;
                         }
                         hidden += 1;
                         if hidden == 10 {
@@ -591,7 +646,7 @@ impl Hands {
         });
     }
 
-    async fn open_app_impl(&self, name: &str, background: bool) -> Result<String> {
+    async fn open_app_impl(&self, name: &str, background: bool, profile: &str) -> Result<String> {
         let q = name.trim().to_lowercase();
         let q = q.strip_prefix("the ").unwrap_or(&q);
         let installed = apps::installed(&apps::application_dirs());
@@ -612,6 +667,13 @@ impl Hands {
                 .cloned()
                 .ok_or_else(|| anyhow!("No installed app matches '{name}'."))?,
         };
+        if app.program.as_deref() == Some("brave") {
+            let said = self.open_brave(profile, None)?;
+            if background {
+                self.hide_when_open(&format!("{} {}", app.name, app.id));
+            }
+            return Ok(said);
+        }
         self.runner.spawn_detached("gtk-launch", &[&app.id])?;
         if background {
             self.hide_when_open(&format!("{} {}", app.name, app.id));
@@ -647,10 +709,16 @@ impl Hands {
                 return Ok(format!("Workspace {ws} is already empty."));
             }
             for c in &on_ws {
-                hypr::dispatch(&self.runner, &hypr::window_expr(hypr::WindowAction::Close, &c.address)?)
-                    .await?;
+                hypr::dispatch(
+                    &self.runner,
+                    &hypr::window_expr(hypr::WindowAction::Close, &c.address)?,
+                )
+                .await?;
             }
-            return Ok(format!("Closed {} on workspace {ws}.", windows_phrase(&on_ws)));
+            return Ok(format!(
+                "Closed {} on workspace {ws}.",
+                windows_phrase(&on_ws)
+            ));
         }
         let name = a
             .app
@@ -662,12 +730,17 @@ impl Hands {
             .ok_or_else(|| anyhow!("No open window matches '{name}'."))?;
         if a.action == WindowOp::Close {
             // "Close Brave" means the app, not just its most recent window.
-            let all: Vec<&hypr::Client> =
-                clients.iter().filter(|o| o.class == c.class && !c.class.is_empty()).collect();
+            let all: Vec<&hypr::Client> = clients
+                .iter()
+                .filter(|o| o.class == c.class && !c.class.is_empty())
+                .collect();
             let all = if all.is_empty() { vec![c] } else { all };
             for w in &all {
-                hypr::dispatch(&self.runner, &hypr::window_expr(hypr::WindowAction::Close, &w.address)?)
-                    .await?;
+                hypr::dispatch(
+                    &self.runner,
+                    &hypr::window_expr(hypr::WindowAction::Close, &w.address)?,
+                )
+                .await?;
             }
             return Ok(format!("Closed {}.", windows_phrase(&all)));
         }
@@ -682,7 +755,9 @@ impl Hands {
                     .ok_or_else(|| anyhow!("Say which workspace number (1-99)."))?;
                 (hypr::WindowAction::MoveTo(ws), "Moved")
             }
-            WindowOp::List | WindowOp::Close | WindowOp::CloseWorkspace => unreachable!("handled above"),
+            WindowOp::List | WindowOp::Close | WindowOp::CloseWorkspace => {
+                unreachable!("handled above")
+            }
         };
         hypr::dispatch(&self.runner, &hypr::window_expr(action, &c.address)?).await?;
         let suffix = match action {
@@ -827,14 +902,27 @@ impl Hands {
         }
         if matches!(a.action, MediaOp::Forward | MediaOp::Rewind) {
             let secs = a.seconds.unwrap_or(10).clamp(1, 3600);
-            let pos = format!("{secs}{}", if a.action == MediaOp::Forward { "+" } else { "-" });
-            return report(async {
-                let out = self.runner.run("playerctl", &["-p", "playerctld", "position", &pos], SHORT).await?;
-                if !out.success {
-                    bail!("Nothing to control: {}", out.reason());
+            let pos = format!(
+                "{secs}{}",
+                if a.action == MediaOp::Forward {
+                    "+"
+                } else {
+                    "-"
                 }
-                self.media_impl(MediaOp::Status).await
-            }.await);
+            );
+            return report(
+                async {
+                    let out = self
+                        .runner
+                        .run("playerctl", &["-p", "playerctld", "position", &pos], SHORT)
+                        .await?;
+                    if !out.success {
+                        bail!("Nothing to control: {}", out.reason());
+                    }
+                    self.media_impl(MediaOp::Status).await
+                }
+                .await,
+            );
         }
         report(self.media_impl(a.action).await)
     }
@@ -843,7 +931,10 @@ impl Hands {
     /// (spotify-adblock). The search URI carries a marker that Alfred's Spicetify
     /// extension (alfred/spotify) acts on; without it the search page is left to tap.
     async fn play_song(&self, kind: PlayKind, song: &str, shuffle: bool) -> Result<String> {
-        let _ = self.runner.run("playerctl", &["--all-players", "pause"], SHORT).await;
+        let _ = self
+            .runner
+            .run("playerctl", &["--all-players", "pause"], SHORT)
+            .await;
         let song = song.replace(['/', '\n'], " ");
         // What spotify-adblock.desktop runs. Not gtk-launch: it rewrites the URI to
         // spotify:///search:… which Spotify ignores. A running Spotify gets it forwarded.
@@ -855,9 +946,19 @@ impl Hands {
             PlayKind::Playlist => ("playlist", format!("the {song} playlist")),
             PlayKind::Liked => ("liked", "your Liked Songs".to_owned()),
         };
-        let tag = if shuffle { format!("{tag}.shuffle") } else { tag.to_owned() };
-        let uri = format!("--uri=spotify:search:alfred-play:{tag}:{}", song.replace(' ', "+"));
-        self.runner.spawn_detached("env", &["LD_PRELOAD=/usr/lib/spotify-adblock.so", "spotify", &uri])?;
+        let tag = if shuffle {
+            format!("{tag}.shuffle")
+        } else {
+            tag.to_owned()
+        };
+        let uri = format!(
+            "--uri=spotify:search:alfred-play:{tag}:{}",
+            song.replace(' ', "+")
+        );
+        self.runner.spawn_detached(
+            "env",
+            &["LD_PRELOAD=/usr/lib/spotify-adblock.so", "spotify", &uri],
+        )?;
         let how = if shuffle { "Shuffling" } else { "Starting" };
         Ok(format!("{how} {what} on Spotify."))
     }
@@ -875,7 +976,10 @@ impl Hands {
         };
         if let Some(v) = verb {
             // playerctld (D-Bus activated) follows the most recently active player.
-            let out = self.runner.run("playerctl", &["-p", "playerctld", v], SHORT).await?;
+            let out = self
+                .runner
+                .run("playerctl", &["-p", "playerctld", v], SHORT)
+                .await?;
             if !out.success {
                 bail!("Nothing to control: {}", out.reason());
             }
@@ -888,7 +992,13 @@ impl Hands {
             .runner
             .run(
                 "playerctl",
-                &["-p", "playerctld", "metadata", "--format", "{{status}}|{{artist}}|{{title}}"],
+                &[
+                    "-p",
+                    "playerctld",
+                    "metadata",
+                    "--format",
+                    "{{status}}|{{artist}}|{{title}}",
+                ],
                 SHORT,
             )
             .await?;
@@ -1443,15 +1553,23 @@ impl Hands {
 
     #[tool(
         description = "Reach sir on his own phone: a WhatsApp message, or a call that reads the text out. Only ever to sir. Use when he asks to be messaged, texted, WhatsApped or called (\"WhatsApp me the news\", \"send that to my phone\", \"call me\"). For a later time use timer with phone instead.",
-        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn phone_me(&self, Parameters(a): Parameters<PhoneArgs>) -> ToolResult {
         report(crate::phone::send(a.action, &a.text).await)
     }
 
     #[tool(
-        description = "Sir's browser tabs (Brave): list them, switch to one, close one (\"close the last tab\", \"close the tab using my camera\"), read the chat on one (Instagram, WhatsApp Web, any page) to summarise it or draft a reply, type a draft into its message box, or send a message there. To reply: read first, say the draft to sir, and only use send once he says to send it.",
-        annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
+        description = "Sir's browser tabs (Brave): list them, switch to one, close one (\"close the last tab\", \"close the tab using my camera\"), reopen the last closed tab (\"bring back that tab\", Ctrl+Shift+T), read the chat on one (Instagram, WhatsApp Web, any page) to summarise it or draft a reply, type a draft into its message box, or send a message there. To reply: read first, say the draft to sir, and only use send once he says to send it.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn browser(&self, Parameters(a): Parameters<BrowserArgs>) -> ToolResult {
         report(self.browser_impl(a).await)
@@ -1460,6 +1578,9 @@ impl Hands {
     async fn browser_impl(&self, a: BrowserArgs) -> Result<String> {
         use crate::browser;
         use serde_json::json;
+        if a.action == BrowserOp::Reopen {
+            return self.reopen_tab().await;
+        }
         let tabs = browser::tabs().await?;
         if a.action == BrowserOp::List {
             return Ok(browser::describe(&tabs));
@@ -1467,7 +1588,7 @@ impl Hands {
         let t = browser::resolve(a.tab.as_deref().unwrap_or(""), &tabs)?;
         let name = t.name();
         match a.action {
-            BrowserOp::List => unreachable!("handled above"),
+            BrowserOp::List | BrowserOp::Reopen => unreachable!("handled above"),
             BrowserOp::Switch => {
                 browser::call(&json!({"op": "focus", "tab": t.id})).await?;
                 Ok(format!("Switched to {name}."))
@@ -1497,18 +1618,177 @@ impl Hands {
                 }
                 let send = a.action == BrowserOp::Send;
                 if send {
-                    self.confirm(&format!("Send on {name}: \"{}\"", clip(text, 200))).await?;
+                    self.confirm(&format!("Send on {name}: \"{}\"", clip(text, 200)))
+                        .await?;
                 }
-                let r = browser::call(&json!({"op": "type", "tab": t.id, "text": text, "send": send})).await?;
+                let r =
+                    browser::call(&json!({"op": "type", "tab": t.id, "text": text, "send": send}))
+                        .await?;
                 if r["typed"] != true {
-                    bail!("Couldn't type on {name}: {}", r["detail"].as_str().unwrap_or("no message box"));
+                    bail!(
+                        "Couldn't type on {name}: {}",
+                        r["detail"].as_str().unwrap_or("no message box")
+                    );
                 }
                 match (send, r["sent"] == true) {
-                    (false, _) => Ok(format!("The draft is in the message box on {name}, not sent.")),
+                    (false, _) => Ok(format!(
+                        "The draft is in the message box on {name}, not sent."
+                    )),
                     (true, true) => Ok(format!("Sent on {name}.")),
-                    (true, false) => bail!("Typed it on {name}, but it doesn't look sent: press Enter there."),
+                    (true, false) => {
+                        bail!("Typed it on {name}, but it doesn't look sent: press Enter there.")
+                    }
                 }
             }
+        }
+    }
+
+    /// Ctrl+Shift+T, pressed only once Brave's window really has focus: in kitty the same
+    /// keys open a terminal tab.
+    async fn reopen_tab(&self) -> Result<String> {
+        let clients = hypr::clients(&self.runner).await?;
+        let w = clients
+            .iter()
+            .find(|c| hypr::class_is(&c.class, "brave"))
+            .ok_or_else(|| anyhow!("Brave isn't open."))?;
+        hypr::dispatch(
+            &self.runner,
+            &hypr::window_expr(hypr::WindowAction::Focus, &w.address)?,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let out = self
+            .runner
+            .run("hyprctl", &["activewindow", "-j"], SHORT)
+            .await?;
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+        if !hypr::class_is(v["class"].as_str().unwrap_or(""), "brave") {
+            bail!("Brave's window didn't come to the front, so I pressed nothing.");
+        }
+        let keys = [
+            "-M", "ctrl", "-M", "shift", "-k", "t", "-m", "shift", "-m", "ctrl",
+        ];
+        let out = self.runner.run("wtype", &keys, SHORT).await?;
+        if !out.success {
+            bail!("Couldn't press Ctrl+Shift+T: {}", out.reason());
+        }
+        Ok("Reopened the last closed tab.".into())
+    }
+
+    #[tool(
+        description = "WhatsApp on this computer (WhatsApp Web in Brave): open sir's chat with a contact or group by name, put a message in its box (words he dictates, or his clipboard when he says paste), and send it only when he says send (he clicks Allow). \"paste this in my chat with Priya\", \"type on my way to Rahul\", \"open the family group\". To reach sir himself on his phone use phone_me.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn whatsapp(&self, Parameters(a): Parameters<WhatsappArgs>) -> ToolResult {
+        report(self.whatsapp_impl(a).await)
+    }
+
+    async fn whatsapp_impl(&self, a: WhatsappArgs) -> Result<String> {
+        use crate::browser;
+        use serde_json::json;
+        const OUTDATED: &str = "The Alfred Browser extension in Brave is out of date: open brave://extensions and press Reload on Alfred Browser once.";
+        // The clipboard goes straight to the page: never through the model, which could reword it.
+        let text = if a.clipboard {
+            let out = self
+                .runner
+                .run("wl-paste", &["--no-newline", "--type", "text"], SHORT)
+                .await?;
+            if !out.success || out.stdout.trim().is_empty() {
+                bail!("The clipboard has no text to paste.");
+            }
+            Some(out.stdout)
+        } else {
+            a.text
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        };
+        let find = || async {
+            browser::tabs()
+                .await
+                .ok()?
+                .into_iter()
+                .find(|t| browser::is_whatsapp(&t.url))
+        };
+        let tab = match find().await {
+            Some(t) => t,
+            None => {
+                self.open_brave("", Some("https://web.whatsapp.com/"))?;
+                let mut found = None;
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    found = find().await;
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found.ok_or_else(|| anyhow!("WhatsApp Web didn't open in Brave."))?
+            }
+        };
+        let outdated = |e: anyhow::Error| {
+            if e.to_string().contains("unknown op") {
+                anyhow!(OUTDATED)
+            } else {
+                e
+            }
+        };
+        let ask = json!({"op": "wa_chats", "tab": tab.id});
+        // The first call loads wa-js into the page, which can outlast one reply window.
+        let r = match browser::call(&ask).await {
+            Err(e) if e.to_string().contains("did not answer") => browser::call(&ask).await,
+            r => r,
+        }
+        .map_err(outdated)?;
+        let chats: Vec<browser::Chat> =
+            serde_json::from_value(r["chats"].clone()).context("bad chat list from WhatsApp")?;
+        let c = browser::pick_chat(&a.chat, &chats)?;
+        let r = browser::call(&json!({"op": "wa_open", "tab": tab.id, "chat": c.id})).await?;
+        let opened = r["active"]
+            .as_str()
+            .filter(|_| r["opened"] == true)
+            .ok_or_else(|| {
+                anyhow!(
+                    "WhatsApp didn't open the chat with {}, so I typed nothing.",
+                    c.title
+                )
+            })?
+            .to_owned();
+        let Some(text) = text else {
+            return Ok(format!("Opened your WhatsApp chat with {}.", c.title));
+        };
+        if a.send {
+            self.confirm(&format!(
+                "Send to {} on WhatsApp: \"{}\"",
+                c.title,
+                clip(&text, 200)
+            ))
+            .await?;
+        }
+        // `chat` makes the extension check the chat is still open: sir may have moved on while Allow was up.
+        let r = browser::call(
+            &json!({"op": "type", "tab": tab.id, "text": text, "send": a.send, "chat": opened}),
+        )
+        .await?;
+        if r["typed"] != true {
+            bail!(
+                "Couldn't type in the chat with {}: {}",
+                c.title,
+                r["detail"].as_str().unwrap_or("no message box")
+            );
+        }
+        match (a.send, r["sent"] == true) {
+            (false, _) => Ok(format!(
+                "It's in the message box of your chat with {}, not sent.",
+                c.title
+            )),
+            (true, true) => Ok(format!("Sent to {} on WhatsApp.", c.title)),
+            (true, false) => bail!(
+                "Typed it to {}, but it doesn't look sent: press Enter there.",
+                c.title
+            ),
         }
     }
 
@@ -1563,10 +1843,13 @@ impl Hands {
 [ -n "$cur" ] && [ "$cur" -gt "$(date +%s)" ] && [ "$cur" -le "$1" ] && exit 0
 echo 0 > "$f" && echo "$1" > "$f""#;
         let epoch = epoch.to_string();
-        if let Ok(out) = self.runner.run("sh", &["-c", ARM, "sh", &epoch], SHORT).await {
-            if !out.success {
-                tracing::debug!("timer: can't arm the RTC wake alarm: {}", out.reason());
-            }
+        if let Ok(out) = self
+            .runner
+            .run("sh", &["-c", ARM, "sh", &epoch], SHORT)
+            .await
+            && !out.success
+        {
+            tracing::debug!("timer: can't arm the RTC wake alarm: {}", out.reason());
         }
     }
 
@@ -1951,26 +2234,57 @@ echo 0 > "$f" && echo "$1" > "$f""#;
             Some(rest) => self.home.join(rest.trim_start_matches('/')),
             None => PathBuf::from(t),
         };
-        let path = std::fs::canonicalize(&path).map_err(|_| anyhow!("{} does not exist.", path.display()))?;
+        let path = std::fs::canonicalize(&path)
+            .map_err(|_| anyhow!("{} does not exist.", path.display()))?;
         // Whatever is read goes to the cloud model, so keys and credentials stay out.
         let p = path.to_string_lossy().to_lowercase();
-        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if ["/.ssh", "/.gnupg", "/.password-store", "/.local/share/keyrings", "/.mozilla", "/.config/brave", "/.config/google-chrome"]
-            .iter()
-            .any(|d| p.contains(d))
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if [
+            "/.ssh",
+            "/.gnupg",
+            "/.password-store",
+            "/.local/share/keyrings",
+            "/.mozilla",
+            "/.config/brave",
+            "/.config/google-chrome",
+        ]
+        .iter()
+        .any(|d| p.contains(d))
             || name.starts_with(".env")
-            || ["secret", "credential", "token", "api_key", "apikey", "notify.env", "id_rsa", "id_ed25519", ".pem", ".key", "shadow"]
-                .iter()
-                .any(|w| name.contains(w))
+            || [
+                "secret",
+                "credential",
+                "token",
+                "api_key",
+                "apikey",
+                "notify.env",
+                "id_rsa",
+                "id_ed25519",
+                ".pem",
+                ".key",
+                "shadow",
+            ]
+            .iter()
+            .any(|w| name.contains(w))
         {
-            bail!("I won't read {}: it looks like it holds keys or passwords.", path.display());
+            bail!(
+                "I won't read {}: it looks like it holds keys or passwords.",
+                path.display()
+            );
         }
         if path.is_dir() {
             let mut names: Vec<String> = std::fs::read_dir(&path)?
                 .flatten()
                 .map(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
-                    if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{n}/") } else { n }
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        format!("{n}/")
+                    } else {
+                        n
+                    }
                 })
                 .filter(|n| !n.starts_with('.'))
                 .collect();
@@ -1986,7 +2300,10 @@ echo 0 > "$f" && echo "$1" > "$f""#;
         }
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         if bytes.iter().take(4096).any(|&b| b == 0) {
-            bail!("{} is not a text file; I can open it instead.", path.display());
+            bail!(
+                "{} is not a text file; I can open it instead.",
+                path.display()
+            );
         }
         Ok(clip(&String::from_utf8_lossy(&bytes), 6000))
     }
@@ -2086,13 +2403,19 @@ echo 0 > "$f" && echo "$1" > "$f""#;
         };
         let mut items: Vec<(bool, String)> = raw
             .iter()
-            .map(|v| (v["done"] == true, v["content"].as_str().unwrap_or("").to_owned()))
+            .map(|v| {
+                (
+                    v["done"] == true,
+                    v["content"].as_str().unwrap_or("").to_owned(),
+                )
+            })
             .collect();
         let open: Vec<usize> = (0..items.len()).filter(|&i| !items[i].0).collect();
         let text = a.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let mut save = |items: &[(bool, String)]| -> Result<()> {
             if let Some(dir) = file.parent() {
-                std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
             }
             raw.resize_with(items.len(), || serde_json::json!({}));
             for (v, (done, t)) in raw.iter_mut().zip(items) {
@@ -2162,7 +2485,10 @@ echo 0 > "$f" && echo "$1" > "$f""#;
             text: None,
         })?;
         let _ = writeln!(out, "To-do list:\n{todo}");
-        for (title, name) in [("Recent notes", "notes.md"), ("Claude jobs", "claude_jobs.md")] {
+        for (title, name) in [
+            ("Recent notes", "notes.md"),
+            ("Claude jobs", "claude_jobs.md"),
+        ] {
             let all = std::fs::read_to_string(self.data_dir.join(name)).unwrap_or_default();
             let lines: Vec<&str> = all.lines().filter(|l| l.starts_with("- ")).collect();
             if !lines.is_empty() {
@@ -2174,7 +2500,11 @@ echo 0 > "$f" && echo "$1" > "$f""#;
         }
         let sessions = recent_claude_sessions(&self.home.join(".claude/projects"), 6);
         if !sessions.is_empty() {
-            let _ = writeln!(out, "\nRecent Claude Code sessions (newest first):\n{}", sessions.join("\n"));
+            let _ = writeln!(
+                out,
+                "\nRecent Claude Code sessions (newest first):\n{}",
+                sessions.join("\n")
+            );
         }
         Ok(out.trim_end().to_owned())
     }
@@ -2188,15 +2518,19 @@ echo 0 > "$f" && echo "$1" > "$f""#;
 
     fn start_claude_impl(&self, a: ClaudeArgs) -> Result<String> {
         let dir = find_project(&self.home, &a.project)?;
-        let name = dir
-            .file_name()
-            .map_or_else(|| dir.display().to_string(), |f| f.to_string_lossy().into_owned());
+        let name = dir.file_name().map_or_else(
+            || dir.display().to_string(),
+            |f| f.to_string_lossy().into_owned(),
+        );
         let task = a.task.as_deref().map(str::trim).filter(|t| !t.is_empty());
         std::fs::create_dir_all(&self.data_dir)
             .with_context(|| format!("creating {}", self.data_dir.display()))?;
         // Hooks go in through --settings, so only sessions Alfred starts report back.
         let hook = std::env::var("LINUX_HANDS_CLAUDE_HOOK").unwrap_or_else(|_| {
-            self.home.join(".local/bin/alfred-claude-hook").display().to_string()
+            self.home
+                .join(".local/bin/alfred-claude-hook")
+                .display()
+                .to_string()
         });
         let entry = serde_json::json!([{"hooks": [{"type": "command", "command": hook}]}]);
         let hooks = self.data_dir.join("claude-hooks.json");
@@ -2209,7 +2543,15 @@ echo 0 > "$f" && echo "$1" > "$f""#;
         let h = hooks.to_string_lossy();
         let title = format!("Claude: {name}");
         self.runner.spawn_detached("code", &[&d])?;
-        let mut args = vec!["--directory", &d, "--title", &title, "claude", "--settings", &h];
+        let mut args = vec![
+            "--directory",
+            &d,
+            "--title",
+            &title,
+            "claude",
+            "--settings",
+            &h,
+        ];
         if let Some(t) = task {
             args.push(t);
         }
@@ -2223,7 +2565,8 @@ echo 0 > "$f" && echo "$1" > "$f""#;
             f,
             "- {} — started {name}: {}",
             Local::now().format("%Y-%m-%d %H:%M"),
-            task.map_or("(no task, just opened)".into(), |t| t.replace(['\n', '\r'], " "))
+            task.map_or("(no task, just opened)".into(), |t| t
+                .replace(['\n', '\r'], " "))
         )?;
         Ok(match task {
             Some(_) => format!("Claude is on it in {name}. I'll tell you when it's done."),
@@ -2234,7 +2577,10 @@ echo 0 > "$f" && echo "$1" > "$f""#;
 
 /// Fold a name for matching: lowercase letters and digits only ("llama.cpp" = "llama cpp").
 fn fold(s: &str) -> String {
-    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// A path, or the best-matching folder one or two levels under ~/Projects.
@@ -2264,10 +2610,9 @@ fn find_project(home: &Path, q: &str) -> Result<PathBuf> {
     };
     let mut best: Option<(usize, PathBuf)> = None;
     let root = home.join("Projects");
-    for (depth, d) in subdirs(&root)
-        .into_iter()
-        .flat_map(|d1| std::iter::once((0, d1.clone())).chain(subdirs(&d1).into_iter().map(|d2| (1, d2))))
-    {
+    for (depth, d) in subdirs(&root).into_iter().flat_map(|d1| {
+        std::iter::once((0, d1.clone())).chain(subdirs(&d1).into_iter().map(|d2| (1, d2)))
+    }) {
         let n = fold(&d.file_name().unwrap_or_default().to_string_lossy());
         let base = if n == want {
             0
@@ -2297,7 +2642,7 @@ fn recent_claude_sessions(projects: &Path, max: usize) -> Vec<String> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let week_ago = std::time::SystemTime::now() - Duration::from_secs(7 * 86400);
     files
         .into_iter()
@@ -2318,7 +2663,11 @@ fn recent_claude_sessions(projects: &Path, max: usize) -> Vec<String> {
 fn first_request(path: &Path) -> Option<(String, String)> {
     use std::io::Read;
     let mut buf = Vec::new();
-    std::fs::File::open(path).ok()?.take(512 * 1024).read_to_end(&mut buf).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .take(512 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
     let text = String::from_utf8_lossy(&buf);
     text.lines().find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
@@ -2337,7 +2686,10 @@ fn first_request(path: &Path) -> Option<(String, String)> {
         if ask.is_empty() || ask.starts_with('<') || ask.starts_with('[') {
             return None;
         }
-        Some((v["cwd"].as_str()?.to_owned(), ask.replace(['\n', '\r'], " ")))
+        Some((
+            v["cwd"].as_str()?.to_owned(),
+            ask.replace(['\n', '\r'], " "),
+        ))
     })
 }
 
@@ -2355,6 +2707,24 @@ impl ServerHandler for Hands {
                  allowed, tell the user plainly and do not retry. Tool replies are already short spoken sentences."
                     .to_string(),
             )
+    }
+}
+
+/// "Brave", "3 Brave windows", "Brave and kitty" — what a close just closed.
+fn windows_phrase(ws: &[&hypr::Client]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for w in ws {
+        if !names.contains(&w.short_class()) {
+            names.push(w.short_class());
+        }
+    }
+    match (names.as_slice(), ws.len()) {
+        ([one], 1) => (*one).to_owned(),
+        ([one], n) => format!("{n} {one} windows"),
+        (many, _) => {
+            let (last, rest) = many.split_last().expect("non-empty");
+            format!("{} and {last}", rest.join(", "))
+        }
     }
 }
 
@@ -2379,8 +2749,14 @@ mod tests {
         .unwrap();
         let by = |c: &str| all.iter().filter(|w| w.class == c).collect::<Vec<_>>();
         assert_eq!(windows_phrase(&by("kitty")), "kitty");
-        assert_eq!(windows_phrase(&by("brave-browser")), "2 brave-browser windows");
-        assert_eq!(windows_phrase(&all.iter().collect::<Vec<_>>()), "brave-browser and kitty");
+        assert_eq!(
+            windows_phrase(&by("brave-browser")),
+            "2 brave-browser windows"
+        );
+        assert_eq!(
+            windows_phrase(&all.iter().collect::<Vec<_>>()),
+            "brave-browser and kitty"
+        );
     }
 
     #[test]
@@ -2409,33 +2785,28 @@ mod tests {
     #[test]
     fn find_project_prefers_exact_then_shallow() {
         let home = scratch("home");
-        for p in ["Projects/voice-agent/alfred", "Projects/oss/llama.cpp", "Projects/alfred-old"] {
+        for p in [
+            "Projects/voice-agent/alfred",
+            "Projects/oss/llama.cpp",
+            "Projects/alfred-old",
+        ] {
             std::fs::create_dir_all(home.join(p)).unwrap();
         }
-        let got = |q: &str| find_project(&home, q).unwrap().strip_prefix(&home).unwrap().to_owned();
+        let got = |q: &str| {
+            find_project(&home, q)
+                .unwrap()
+                .strip_prefix(&home)
+                .unwrap()
+                .to_owned()
+        };
         assert_eq!(got("alfred"), Path::new("Projects/voice-agent/alfred"));
         assert_eq!(got("llama cpp"), Path::new("Projects/oss/llama.cpp"));
-        assert_eq!(got("the voice agent project"), Path::new("Projects/voice-agent"));
+        assert_eq!(
+            got("the voice agent project"),
+            Path::new("Projects/voice-agent")
+        );
         assert_eq!(got("~/Projects/oss"), Path::new("Projects/oss"));
         assert!(find_project(&home, "zzz nothing").is_err());
         let _ = std::fs::remove_dir_all(&home);
-    }
-}
-
-/// "Brave", "3 Brave windows", "Brave and kitty" — what a close just closed.
-fn windows_phrase(ws: &[&hypr::Client]) -> String {
-    let mut names: Vec<&str> = Vec::new();
-    for w in ws {
-        if !names.contains(&w.short_class()) {
-            names.push(w.short_class());
-        }
-    }
-    match (names.as_slice(), ws.len()) {
-        ([one], 1) => (*one).to_owned(),
-        ([one], n) => format!("{n} {one} windows"),
-        (many, _) => {
-            let (last, rest) = many.split_last().expect("non-empty");
-            format!("{} and {last}", rest.join(", "))
-        }
     }
 }
