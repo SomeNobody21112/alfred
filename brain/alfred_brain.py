@@ -322,6 +322,10 @@ APP_ALIAS = {"browser": "brave", "break": "brave", "brave browser": "brave", "mu
 
 def fast_route(text: str, classes=None):
     """A spoken command that needs no model: (tool, args), else None."""
+    # "type ... in here" is the app in front, never a chat name; keep the words as said (norm drops punctuation)
+    if m := re.fullmatch(r"\s*(?:alfred[\s,]*)?type\s+(.+?)[\s,]+(?:in )?here[\s.!?]*", text, re.I):
+        if m[1].lower().strip(" ,.") not in {"it", "in", "that", "this", "it in", "that in", "this in"}:
+            return "keyboard", {"text": m[1].strip(" ,")}
     t = norm(text)
     if not t or len(t.split()) > 8:
         return None
@@ -1547,6 +1551,8 @@ def self_test() -> None:
         assert fr(said) == ("browser", {"action": "reopen"}), said
     assert fr("Open Brave.") == ("open_app", {"name": "brave"}) and fr("open my browser") == ("open_app", {"name": "brave"})
     assert fr("open brave in my kannan account") is None and fr("reopen the chat") is None
+    assert fr("Type hello team, quick update in here.") == ("keyboard", {"text": "hello team, quick update"})
+    assert fr("type it in here") is None and fr("type in here") is None and fr("type on my way to Rahul") is None
     assert fr("Close this workspace.") == ("window", {"action": "close_workspace"})
     assert fr("close the workspace") == ("window", {"action": "close_workspace"})
     assert fr("close workspace one") == ("window", {"action": "close_workspace", "workspace": 1})
