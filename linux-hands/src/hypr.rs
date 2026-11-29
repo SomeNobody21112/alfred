@@ -20,6 +20,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Workspace {
+    /// Hyprland 0.57 gives special (hidden) workspaces no id; 0 here, as real ones start at 1.
+    #[serde(default)]
     pub id: i64,
     #[serde(default)]
     pub name: String,
@@ -320,6 +322,20 @@ mod tests {
         assert!(!valid_address("abc"));
         assert!(!valid_address("0x1' }) os.execute('rm -rf ~') --"));
         assert!(window_expr(WindowAction::Close, "0x1'); hl.dsp.exit() --").is_err());
+    }
+
+    #[test]
+    fn a_window_on_a_special_workspace_has_no_id_and_still_parses() {
+        // Real Hyprland 0.57.2 output for Spotify that Alfred hid; one such window used to fail the whole list.
+        let json = r#"[{"address":"0x557b7d29ae30","mapped":true,"workspace":{"address":"special:background","type":"special","name":"special:background"},"class":"Spotify","title":"Spotify Free","focusHistoryID":3},
+                       {"address":"0x557b7d53c700","mapped":true,"workspace":{"id":1,"name":"1"},"class":"brave-browser","title":"x","focusHistoryID":0}]"#;
+        let c = parse_clients(json).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].class, "brave-browser");
+        assert_eq!(
+            (c[1].workspace.id, c[1].workspace.name.as_str()),
+            (0, HIDDEN_WORKSPACE)
+        );
     }
 
     #[tokio::test]

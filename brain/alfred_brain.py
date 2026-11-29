@@ -221,6 +221,17 @@ def unwrap_args(call: dict) -> None:
     if isinstance(a, dict) and "arguments" in a and set(a) <= {"name", "arguments"}:
         inner = a["arguments"]
         f["arguments"] = inner if isinstance(inner, str) else json.dumps(inner)
+        try:
+            a = json.loads(f["arguments"])
+        except ValueError:
+            return
+    act = a.get("action") if isinstance(a, dict) else None
+    # Models copy phrases into browser's action ("bring back that tab", "Ctrl+Shift+T") instead of "reopen".
+    if f.get("name") == "browser" and isinstance(act, str) and not re.fullmatch(r"[a-z_]+", act) and REOPEN.search(act):
+        f["arguments"] = json.dumps({**a, "action": "reopen"})
+
+
+REOPEN = re.compile(r"re-?open|restore|undo|\b(bring|get)\b.*\bback\b|shift\s*\+\s*t\b", re.I)
 
 
 def chat(messages: list, tools=None, chain=CHAIN, timeout: float = 25, max_tokens: int = 1024):
@@ -299,7 +310,7 @@ def number(word: str):
 def open_window_classes() -> list:
     try:
         out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3).stdout
-        return [c.get("class", "").lower() for c in json.loads(out) if c.get("workspace", {}).get("id", -1) != -1]
+        return [c.get("class", "").lower() for c in json.loads(out) if c.get("workspace", {}).get("id", 0) != -1]   # special workspaces have no id
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
 
@@ -1350,6 +1361,14 @@ def self_test() -> None:
         c = {"function": {"name": "media", "arguments": raw}}
         unwrap_args(c)
         assert json.loads(c["function"]["arguments"] or "{}") == want, (raw, c)
+    for act in ('bring back that tab', 'Ctrl+Shift+T', 'reopen the tab I closed'):
+        c = {'function': {'name': 'browser', 'arguments': json.dumps({'action': act})}}
+        unwrap_args(c)
+        assert json.loads(c['function']['arguments']) == {'action': 'reopen'}, act
+    for name, act in (('browser', 'close'), ('browser', 'type a message'), ('media', 'bring back the song')):
+        c = {'function': {'name': name, 'arguments': json.dumps({'action': act})}}
+        unwrap_args(c)
+        assert json.loads(c['function']['arguments'])['action'] == act, act
     real, tmp = NOTES_FILE, Path(tempfile.mkdtemp()) / "notes.md"
     NOTES_FILE = tmp
     assert recent_notes() == ""                                   # no notes yet

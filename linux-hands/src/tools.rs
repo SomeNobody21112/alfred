@@ -348,7 +348,8 @@ pub enum BrowserOp {
         alias = "restore",
         alias = "undo_close",
         alias = "reopen_tab",
-        alias = "bring_back"
+        alias = "bring_back",
+        alias = "Ctrl+Shift+T"
     )]
     Reopen,
 }
@@ -358,7 +359,7 @@ pub struct BrowserArgs {
     /// list (say the open tabs), switch (bring a tab to the front), close, read
     /// (the latest chat or text on a tab), type (a draft into its message box, not
     /// sent), send (sir clicks Allow first) or reopen (bring back the last closed
-    /// tab, Ctrl+Shift+T). Which tab goes in `tab`, never here.
+    /// tab). Which tab goes in `tab`, never here.
     pub action: BrowserOp,
     /// Which tab, in sir's words: "current", "first", "last", "3", "second
     /// last", a site or title like "instagram" or "whatsapp", "camera" (the tab
@@ -1564,7 +1565,7 @@ impl Hands {
     }
 
     #[tool(
-        description = "Sir's browser tabs (Brave): list them, switch to one, close one (\"close the last tab\", \"close the tab using my camera\"), reopen the last closed tab (\"bring back that tab\", Ctrl+Shift+T), read the chat on one (Instagram, WhatsApp Web, any page) to summarise it or draft a reply, type a draft into its message box, or send a message there. To reply: read first, say the draft to sir, and only use send once he says to send it.",
+        description = "Sir's browser tabs (Brave): list them, switch to one, close one (\"close the last tab\", \"close the tab using my camera\"), reopen the last closed tab (action reopen: \"bring back that tab\", \"I closed that by mistake\"), read the chat on one (Instagram, WhatsApp Web, any page) to summarise it or draft a reply, type a draft into its message box, or send a message there. To reply: read first, say the draft to sir, and only use send once he says to send it.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
