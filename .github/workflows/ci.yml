@@ -38,6 +38,7 @@ jobs:
       # Self-checks only: no models, keys, microphone or desktop on the runner.
       - run: python brain/alfred_brain.py --self-test
       - run: python followup/alfred_followup.py --self-test
+      - run: python telegram/alfred_telegram.py --self-test
 
   extension:
     runs-on: ubuntu-latest

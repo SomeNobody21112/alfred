@@ -1,0 +1,11 @@
+[Unit]
+Description=Alfred on Telegram (text him; @sh1m13_alfred_bot, sir's id only)
+After=graphical-session.target alfred-brain.service linux-hands.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/Projects/voice-agent/alfred/telegram/alfred_telegram.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
